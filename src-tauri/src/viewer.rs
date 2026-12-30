@@ -662,13 +662,13 @@ impl ViewerApp {
                 let target_w = (cw as f64).clamp(720.0, 1120.0);
                 let target_h = (ch as f64).clamp(460.0, 720.0);
                 let _ = gl.window.request_inner_size(LogicalSize::new(target_w, target_h));
-                gl.window.set_title("Sumi · 启动器直通");
+                gl.window.set_title("Sumi - Launcher");
             } else {
                 gl.window.set_title(
                     if self.src.as_ref().map(|s| s.headless).unwrap_or(false) {
-                        "Sumi · 虚拟显示器"
+                        "Sumi - Virtual Display"
                     } else {
-                        "Sumi · 映窗"
+                        "Sumi"
                     },
                 );
                 if self.spec.fullscreen {
@@ -926,13 +926,13 @@ impl ApplicationHandler for ViewerApp {
             return;
         }
         let title = if self.src.as_ref().map(|s| s.headless).unwrap_or(false) {
-            "Sumi · 虚拟显示器"
+            "Sumi - Virtual Display"
         } else {
-            "Sumi · 映窗"
+            "Sumi"
         };
         let mut attrs = WindowAttributes::default()
             .with_title(if self.in_launcher_mode {
-                "Sumi · 启动器直通"
+                "Sumi - Launcher"
             } else {
                 title
             })

@@ -346,6 +346,17 @@ extern "C" {
         event_mask: c_long,
         event_send: *mut XEvent,
     ) -> Status;
+    pub fn XWarpPointer(
+        display: *mut Display,
+        src_w: Window,
+        dest_w: Window,
+        src_x: c_int,
+        src_y: c_int,
+        src_width: c_uint,
+        src_height: c_uint,
+        dest_x: c_int,
+        dest_y: c_int,
+    ) -> c_int;
     pub fn XKeysymToKeycode(display: *mut Display, keysym: KeySym) -> u8;
     pub fn XSetAuthorization(
         name: *mut c_char,

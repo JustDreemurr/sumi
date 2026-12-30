@@ -1051,6 +1051,9 @@ impl Source {
             }
             LAST_ERROR.store(0, Ordering::SeqCst);
             XCompositeRedirectWindow(self.display, w, CompositeRedirectAutomatic);
+            if self.headless {
+                XSetInputFocus(self.display, w, RevertToPointerRoot, CurrentTime);
+            }
             XSync(self.display, False);
             self.redirected = LAST_ERROR.load(Ordering::SeqCst) == 0;
             self.watch();
@@ -1169,7 +1172,23 @@ impl Source {
                 return GrabResult::Closed("仅支持 24 / 32 位真彩色窗口".into());
             }
             if self.headless {
-                self.origin = (a.x + a.border_width, a.y + a.border_width);
+                let (mut rx, mut ry) = (a.x + a.border_width, a.y + a.border_width);
+                let mut child = 0;
+                if XTranslateCoordinates(
+                    self.display,
+                    self.win,
+                    self.root,
+                    0,
+                    0,
+                    &mut rx,
+                    &mut ry,
+                    &mut child,
+                ) != 0
+                {
+                    self.origin = (rx, ry);
+                } else {
+                    self.origin = (a.x + a.border_width, a.y + a.border_width);
+                }
             }
             let new_size = Size2D::new(a.width as u32, a.height as u32);
             if self.size != new_size || (force && (!self.nested || self.headless)) {
@@ -1275,7 +1294,36 @@ impl Source {
         }
     }
 
-    pub fn mouse(&mut self, mut p: (i32, i32), button: u32, down: bool) {
+    fn headless_motion_coords(&self, p: (i32, i32)) -> (i32, i32) {
+        if !self.headless || self.display.is_null() || self.size.is_empty() {
+            return (p.0 + self.origin.0, p.1 + self.origin.1);
+        }
+        unsafe {
+            let scr = XDefaultScreen(self.display);
+            let out_w = XDisplayWidth(self.display, scr) as f64;
+            let out_h = XDisplayHeight(self.display, scr) as f64;
+            let win_w = self.size.width as f64;
+            let win_h = self.size.height as f64;
+            if out_w > 0.0 && out_h > 0.0 && win_w > 0.0 && win_h > 0.0 {
+                // Gamescope headless maps libei absolute pointer coords over its
+                // aspect-fitted virtual output rectangle (-W x -H).
+                let scale = (out_w / win_w).min(out_h / win_h);
+                let fit_w = win_w * scale;
+                let fit_h = win_h * scale;
+                let off_x = (out_w - fit_w) * 0.5;
+                let off_y = (out_h - fit_h) * 0.5;
+                let gx = (off_x + p.0 as f64 * scale).round() as i32;
+                let gy = (off_y + p.1 as f64 * scale).round() as i32;
+                return (
+                    gx.clamp(0, (out_w as i32).saturating_sub(1)),
+                    gy.clamp(0, (out_h as i32).saturating_sub(1)),
+                );
+            }
+        }
+        (p.0 + self.origin.0, p.1 + self.origin.1)
+    }
+
+    pub fn mouse(&mut self, p: (i32, i32), button: u32, down: bool) {
         if self.win == 0 || self.display.is_null() {
             return;
         }
@@ -1288,34 +1336,73 @@ impl Source {
         }
         unsafe {
             if self.nested {
-                if self.headless {
-                    p.0 += self.origin.0;
-                    p.1 += self.origin.1;
-                }
                 let scr = XDefaultScreen(self.display);
-                XTestFakeMotionEvent(self.display, scr, p.0, p.1, 0);
-                if button != 0 && down {
-                    let (mut rr, mut child) = (0, 0);
-                    let (mut x, mut y, mut u, mut v) = (0, 0, 0, 0);
-                    let mut mask = 0;
-                    if XQueryPointer(
-                        self.display,
-                        self.root,
-                        &mut rr,
-                        &mut child,
-                        &mut x,
-                        &mut y,
-                        &mut u,
-                        &mut v,
-                        &mut mask,
-                    ) != 0
-                        && child != 0
-                    {
-                        XSetInputFocus(self.display, child, RevertToPointerRoot, CurrentTime);
+                if self.headless {
+                    // Gamescope headless Xwayland uses libei mapped to the fitted output rect,
+                    // while XWarpPointer updates X11 pointer coordinates directly inside `self.win`.
+                    let (gx, gy) = self.headless_motion_coords(p);
+                    XTestFakeMotionEvent(self.display, scr, gx, gy, 0);
+                    XWarpPointer(self.display, 0, self.win, 0, 0, 0, 0, p.0, p.1);
+                    if button != 0 && down {
+                        XSetInputFocus(self.display, self.win, RevertToPointerRoot, CurrentTime);
+                        XSync(self.display, False);
+                        let (mut rr, mut child) = (0, 0);
+                        let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
+                        let mut mask = 0;
+                        XQueryPointer(
+                            self.display,
+                            self.win,
+                            &mut rr,
+                            &mut child,
+                            &mut rx,
+                            &mut ry,
+                            &mut wx,
+                            &mut wy,
+                            &mut mask,
+                        );
+                        eprintln!(
+                            "Sumi: click btn={button} client=({},{}) gs=({gx},{gy}) win={}x{} origin=({},{}) ptr_win=({wx},{wy})",
+                            p.0, p.1, self.size.width, self.size.height, self.origin.0, self.origin.1
+                        );
                     }
-                }
-                if button != 0 {
-                    XTestFakeButtonEvent(self.display, button, if down { True } else { False }, 0);
+                    if button != 0 {
+                        XTestFakeButtonEvent(
+                            self.display,
+                            button,
+                            if down { True } else { False },
+                            0,
+                        );
+                    }
+                } else {
+                    XTestFakeMotionEvent(self.display, scr, p.0, p.1, 0);
+                    if button != 0 && down {
+                        let (mut rr, mut child) = (0, 0);
+                        let (mut x, mut y, mut u, mut v) = (0, 0, 0, 0);
+                        let mut mask = 0;
+                        if XQueryPointer(
+                            self.display,
+                            self.root,
+                            &mut rr,
+                            &mut child,
+                            &mut x,
+                            &mut y,
+                            &mut u,
+                            &mut v,
+                            &mut mask,
+                        ) != 0
+                            && child != 0
+                        {
+                            XSetInputFocus(self.display, child, RevertToPointerRoot, CurrentTime);
+                        }
+                    }
+                    if button != 0 {
+                        XTestFakeButtonEvent(
+                            self.display,
+                            button,
+                            if down { True } else { False },
+                            0,
+                        );
+                    }
                 }
             } else {
                 let mut ev: XEvent = std::mem::zeroed();
