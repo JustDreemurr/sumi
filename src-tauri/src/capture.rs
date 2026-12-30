@@ -281,6 +281,8 @@ pub struct Source {
     win_visual: *mut Visual,
     atoms: CachedAtoms,
     logged_backend: bool,
+    attached_at: Option<Instant>,
+    rebound_after_attach: bool,
     pub error: String,
     pub last_exit_code: Option<i32>,
 }
@@ -315,6 +317,8 @@ impl Default for Source {
             win_visual: std::ptr::null_mut(),
             atoms: CachedAtoms::default(),
             logged_backend: false,
+            attached_at: None,
+            rebound_after_attach: false,
             error: String::new(),
             last_exit_code: None,
         }
@@ -601,6 +605,8 @@ impl Source {
         self.dma = None;
         self.attr_valid = false;
         self.logged_backend = false;
+        self.attached_at = None;
+        self.rebound_after_attach = false;
         if !self.display.is_null() {
             if let Some(shm) = self.shm.take() {
                 unsafe { shm.destroy(self.display) };
@@ -1275,6 +1281,8 @@ impl Source {
         self.win = w;
         self.attr_valid = false;
         self.logged_backend = false;
+        self.attached_at = Some(Instant::now());
+        self.rebound_after_attach = false;
         unsafe {
             let (mut e, mut b) = (0, 0);
             if self.win == 0 || XCompositeQueryExtension(self.display, &mut e, &mut b) == 0 {
@@ -1455,14 +1463,20 @@ impl Source {
                 return GrabResult::Unchanged;
             }
 
-            // Re-name XComposite pixmap ONLY on initial attach, resize/configure, or DMA-BUF retry
-            // (never tear down a healthy active DMA-BUF every second!)
+            // Re-name XComposite pixmap on initial attach, resize/configure, 250ms post-attach
+            // (Wine/DXVK replaces the initial blank white GDI pixmap when D3D/Vulkan initializes),
+            // and 1s housekeeping `force` (handles swapchain recreation without per-frame overhead).
             let resized = self.size != new_size;
+            let post_attach_rebind = !self.rebound_after_attach
+                && self
+                    .attached_at
+                    .map(|t| t.elapsed() >= Duration::from_millis(250))
+                    .unwrap_or(false);
+            if post_attach_rebind {
+                self.rebound_after_attach = true;
+            }
             let need_pixmap = (!self.nested || self.headless)
-                && (resized
-                    || saw_configure
-                    || self.pix == 0
-                    || (force && self.dma_possible && self.dma.is_none()));
+                && (resized || saw_configure || force || post_attach_rebind || self.pix == 0);
             if resized {
                 self.size = new_size;
             }
