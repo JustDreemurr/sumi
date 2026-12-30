@@ -34,7 +34,7 @@ fn main() {
             std::process::exit(2);
         }
         let cfg = load_config();
-        let fps = *FPS_OPTIONS.get(cfg.fps_index).unwrap_or(&120);
+        let fps = *FPS_OPTIONS.get(cfg.fps_index).unwrap_or(&0);
         let resolution = if args[1].eq_ignore_ascii_case("auto") {
             cfg.virtual_size.clone()
         } else {
@@ -58,6 +58,9 @@ fn main() {
             selected: cfg.selected,
             strength: cfg.amount,
             fps,
+            min_fps: cfg.min_fps,
+            screenshots_dir: cfg.screenshots_dir,
+            screenshot_template: cfg.screenshot_template,
             fullscreen: cfg.full,
             auto_skip_launcher: cfg.auto_skip_launcher,
             launcher_size_ratio: cfg.launcher_size_ratio,
@@ -78,13 +81,16 @@ fn main() {
             std::process::exit(2);
         };
         let cfg = load_config();
-        let fps = *FPS_OPTIONS.get(cfg.fps_index).unwrap_or(&120);
+        let fps = *FPS_OPTIONS.get(cfg.fps_index).unwrap_or(&0);
         let spec = ViewerLaunchSpec {
             source: ViewerSource::Image { path: path.clone() },
             profiles: cfg.profiles,
             selected: cfg.selected,
             strength: cfg.amount,
             fps,
+            min_fps: cfg.min_fps,
+            screenshots_dir: cfg.screenshots_dir,
+            screenshot_template: cfg.screenshot_template,
             fullscreen: cfg.full,
             auto_skip_launcher: false,
             launcher_size_ratio: cfg.launcher_size_ratio,
@@ -105,7 +111,7 @@ fn main() {
             std::process::exit(2);
         }
         let cfg = load_config();
-        let fps = *FPS_OPTIONS.get(cfg.fps_index).unwrap_or(&120);
+        let fps = *FPS_OPTIONS.get(cfg.fps_index).unwrap_or(&0);
         let spec = ViewerLaunchSpec {
             source: ViewerSource::Virtual {
                 args: args[1..].to_vec(),
@@ -127,6 +133,9 @@ fn main() {
             selected: cfg.selected,
             strength: cfg.amount,
             fps,
+            min_fps: cfg.min_fps,
+            screenshots_dir: cfg.screenshots_dir,
+            screenshot_template: cfg.screenshot_template,
             fullscreen: cfg.full,
             auto_skip_launcher: cfg.auto_skip_launcher,
             launcher_size_ratio: cfg.launcher_size_ratio,

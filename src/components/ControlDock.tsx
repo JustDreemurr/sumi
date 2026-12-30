@@ -1,4 +1,4 @@
-import { motion } from "framer-motion";
+import { ScreenshotSettings, type ScreenshotOptions } from "./ScreenshotSettings";
 import { Activity, Maximize2, Monitor } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -30,6 +30,9 @@ interface ControlDockProps {
   onSelectMonitor: (idx: number) => void;
 
   fpsIndex: number;
+  minFps: number;
+  onMinimumChange: (fps: number) => void;
+  screenshot: ScreenshotOptions;
   onFpsIndexChange: (idx: number) => void;
 
   fullscreen: boolean;
@@ -54,15 +57,8 @@ const HUD_CORNERS: {
   { id: "bottom-right", label: "右下" },
 ];
 
-const ORDERED_FPS: { idx: number; fps: number }[] = [
-  { idx: 2, fps: 15 },
-  { idx: 0, fps: 30 },
-  { idx: 1, fps: 60 },
-  { idx: 3, fps: 90 },
-  { idx: 4, fps: 120 },
-  { idx: 5, fps: 144 },
-  { idx: 6, fps: 160 },
-];
+// Sort for presentation only. Persisted indices are shared with the CLI.
+const ORDERED_FPS = FPS_OPTIONS.map((fps, idx) => ({ fps, idx })).sort((a, b) => a.fps - b.fps);
 
 export function ControlDock({
   strength,
@@ -71,6 +67,9 @@ export function ControlDock({
   selectedMonitor,
   onSelectMonitor,
   fpsIndex,
+  minFps,
+  onMinimumChange,
+  screenshot,
   onFpsIndexChange,
   fullscreen,
   onFullscreenChange,
@@ -84,10 +83,10 @@ export function ControlDock({
       <CardHeader className="flex-row items-center justify-between space-y-0">
         <div>
           <CardTitle>渲染与输出</CardTitle>
-          <CardDescription>强度混合、目标显示器与帧率上限</CardDescription>
+          <CardDescription>滤镜强度、显示器与动态帧率</CardDescription>
         </div>
         <Badge variant="outline" className="font-mono-num">
-          {FPS_OPTIONS[fpsIndex] ?? 120} FPS
+          {FPS_OPTIONS[fpsIndex] ? `上限 ${FPS_OPTIONS[fpsIndex]} FPS` : "跟随刷新率"}
         </Badge>
       </CardHeader>
 
@@ -135,35 +134,43 @@ export function ControlDock({
           </Select>
         </div>
 
-        {/* Segmented FPS Selector */}
-        <div className="space-y-1.5">
-          <Label>采集与渲染帧率上限</Label>
-          <div className="grid grid-cols-7 gap-1 rounded-lg border border-border bg-muted/40 p-1">
-            {ORDERED_FPS.map(({ idx, fps }) => {
-              const active = fpsIndex === idx;
-              return (
-                <button
-                  key={fps}
-                  type="button"
-                  onClick={() => onFpsIndexChange(idx)}
-                  className={`relative z-10 rounded-md py-1 font-mono-num text-[11px] font-medium transition-colors cursor-pointer ${
-                    active
-                      ? "font-semibold text-primary-foreground"
-                      : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="shadcn-fps-pill"
-                      transition={{ type: "spring", stiffness: 540, damping: 36 }}
-                      className="absolute inset-0 -z-10 rounded-md bg-primary shadow-xs"
-                    />
-                  )}
-                  {fps}
-                </button>
-              );
-            })}
+        <div className="space-y-2">
+          <div className="grid grid-cols-2 gap-3">
+            <div className="min-w-0 space-y-1.5">
+              <Label htmlFor="min-fps">最低帧率</Label>
+              <Select value={String(minFps)} onValueChange={(v) => onMinimumChange(Number(v))}>
+                <SelectTrigger id="min-fps" className="tabular-nums">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {[0, 1, 5, 10, 15].map((fps) => (
+                    <SelectItem key={fps} value={String(fps)}>
+                      {fps ? `${fps} FPS` : "仅新帧"}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="min-w-0 space-y-1.5">
+              <Label htmlFor="max-fps">帧率上限</Label>
+              <Select value={String(fpsIndex)} onValueChange={(v) => onFpsIndexChange(Number(v))}>
+                <SelectTrigger id="max-fps" className="tabular-nums">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {ORDERED_FPS.map(({ idx, fps }) => (
+                    <SelectItem key={idx} value={String(idx)}>
+                      {fps ? `${fps} FPS` : "自动"}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
           </div>
+          <p className="text-xs leading-5 text-muted-foreground">
+            {minFps ? "画面静止时按最低帧率刷新。" : "画面静止时暂停渲染。"}
+            新帧到达后自动提速，最高跟随显示器刷新率。
+          </p>
         </div>
 
         {/* Fullscreen Switch */}
@@ -183,22 +190,23 @@ export function ControlDock({
         <div className="space-y-2 rounded-lg border border-border bg-muted/25 px-3 py-2.5">
           <div className="flex items-center justify-between">
             <span className="flex items-center gap-2 text-xs font-medium">
-              <Activity className="h-3.5 w-3.5 text-emerald-500" />
-              游戏内帧率监控叠加层
+              <Activity className="h-3.5 w-3.5 text-muted-foreground" />
+              游戏内状态栏
             </span>
             <Switch
               checked={showFpsOverlay}
               onCheckedChange={onShowFpsOverlayChange}
-              aria-label="启用游戏内帧率监控叠加层"
+              aria-label="启用游戏内状态栏"
             />
           </div>
           {showFpsOverlay && (
-            <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-2">
-              <span className="text-[11px] text-muted-foreground">叠加位置（Shift+F8 切角）</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+              <span className="text-[11px] text-muted-foreground">位置 · Shift + F8</span>
               <div className="flex items-center gap-1">
                 {HUD_CORNERS.map((c) => (
                   <Button
                     key={c.id}
+                    aria-pressed={fpsOverlayPosition === c.id}
                     size="sm"
                     variant={fpsOverlayPosition === c.id ? "default" : "outline"}
                     onClick={() => onFpsOverlayPositionChange(c.id)}
@@ -211,6 +219,7 @@ export function ControlDock({
             </div>
           )}
         </div>
+        <ScreenshotSettings {...screenshot} />
       </CardContent>
     </Card>
   );

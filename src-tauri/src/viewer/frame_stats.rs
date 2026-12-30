@@ -38,6 +38,11 @@ impl FrameStats {
         self.pending = true;
     }
 
+    // A minimum-rate refresh is real filter work but not a new source frame.
+    pub fn forced_refresh(&mut self) {
+        self.pending = true;
+    }
+
     /// Call only after a successful swap. Multiple grabs can coalesce into one
     /// redraw. Resizing, switching profiles or repainting the HUD alone isn't a frame.
     pub fn swapped(&mut self, now: Instant, rendered: bool, draw_time: Duration) {
@@ -123,6 +128,20 @@ pub(super) fn compute_frametime_stats(samples: &[f32]) -> (f32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forced_refresh_counts_as_a_render_but_not_a_capture_or_a_hud_swap() {
+        let start = Instant::now();
+        let mut stats = FrameStats::new(start);
+        for i in 1..=10 {
+            let now = start + Duration::from_millis(i * 100);
+            stats.forced_refresh();
+            stats.swapped(now, true, Duration::from_millis(1));
+            stats.swapped(now, false, Duration::ZERO);
+        }
+        let s = stats.sample(start + SECOND);
+        assert_eq!((s.capture_fps, s.render_fps, s.swap_fps), (0, 10, 20));
+    }
 
     #[test]
     fn slow_frames_count_and_idle_resets_history() {

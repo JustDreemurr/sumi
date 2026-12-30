@@ -116,6 +116,43 @@ fn all_filters_render_flat_tones_and_color_edges() {
                     "{name}: {red:?} {blue:?}"
                 );
             }
+            if matches!(kind, KIND_ARTCNN | KIND_ARTCNN_DS | KIND_ARTCNN_DN) {
+                // The two frames have the same BT.709 luma to within 0.001 / 255.
+                // Recombining saturated chroma must not change the CNN prediction.
+                renderer.chain = vec![Step::new(kind)];
+                renderer.reset_chain();
+                let mut render_edge = |gray: bool| {
+                    let mut bgra = Vec::with_capacity(32 * 32 * 4);
+                    for _ in 0..32 {
+                        for x in 0..32 {
+                            bgra.extend_from_slice(&match (gray, x < 16) {
+                                (true, true) => [54, 54, 54, 255],
+                                (true, false) => [173, 173, 173, 255],
+                                (false, true) => [0, 0, 254, 255],
+                                (false, false) => [4, 240, 5, 255],
+                            });
+                        }
+                    }
+                    let frame = CpuFrame {
+                        width: 32,
+                        height: 32,
+                        bgra,
+                    };
+                    renderer.mark_dirty();
+                    renderer.paint(target, &frame, &mut None, 0.0, false, HudCorner::TopLeft);
+                    assert_eq!(renderer.error, None);
+                    renderer.grab_framebuffer(target)
+                };
+                let gray = render_edge(true);
+                let color = render_edge(false);
+                for (g, c) in gray.chunks_exact(4).zip(color.chunks_exact(4)) {
+                    let y = 0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32;
+                    assert!(
+                        (y - g[0] as f32).abs() <= 2.0,
+                        "kind={kind} RGB={c:?} Y={y} gray={g:?}"
+                    );
+                }
+            }
         }
         renderer.cleanup();
     }

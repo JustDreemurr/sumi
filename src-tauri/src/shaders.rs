@@ -96,7 +96,7 @@ void main(){
 pub fn assemble_pass_glsl(pass: &ShaderPass, es300: bool) -> String {
     let mut s = String::with_capacity(pass.glsl.len() + 256);
     if es300 {
-        s.push_str("#version 300 es\nprecision highp float;\nprecision highp int;\n");
+        s.push_str("#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n");
     } else {
         s.push_str("#version 330 core\n");
     }
@@ -114,6 +114,8 @@ pub fn assemble_pass_glsl(pass: &ShaderPass, es300: bool) -> String {
 
 /// Convert legacy Anime4K-S shader (using `src`, `original`, `color`) to unified pass body.
 fn legacy_to_unified(body: &str) -> String {
+    // Restore S / Soft S use strength in their residual. As in Renderer::paint,
+    // run the full filter here and blend with the original once at presentation.
     let mut out = String::from(
         "#define src u_t0\n#define original u_t1\n#define color u_o0\n",
     );

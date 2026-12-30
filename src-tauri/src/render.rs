@@ -1,3 +1,8 @@
+mod duplicate;
+mod overlay;
+mod readback;
+pub(crate) use readback::Readback;
+
 use crate::capture::CpuFrame;
 use crate::chain::{Size2D, Step, KIND_SOFT};
 use crate::gpu::SharedFrame;
@@ -88,6 +93,8 @@ pub struct Renderer {
     pbo_bytes: usize,
     vao: glow::VertexArray,
     imports: Vec<(SharedFrame, glow::Texture)>,
+    detector: Option<duplicate::Detector>,
+    detection_failed: bool,
     cpu_storage: Size2D,
     allocated: Size2D,
     dirty: bool,
@@ -101,6 +108,7 @@ pub struct Renderer {
     strength: i32,
     pub split: f32,
 
+    pub(crate) osd_scale: f32,
     osd: OsdRenderer,
     help_tex: Option<OsdTexture>,
     toast_tex: Option<OsdTexture>,
@@ -178,6 +186,8 @@ impl Renderer {
             pbo_bytes: 0,
             vao,
             imports: Vec::new(),
+            detector: None,
+            detection_failed: false,
             cpu_storage: Size2D::new(0, 0),
             allocated: Size2D::new(0, 0),
             dirty: true,
@@ -189,6 +199,7 @@ impl Renderer {
             bypass_chain: false,
             strength: 100,
             split: 0.0,
+            osd_scale: 1.0,
             osd: OsdRenderer::new(),
             help_tex: None,
             toast_tex: None,
@@ -230,6 +241,7 @@ impl Renderer {
     }
 
     unsafe fn clear_imports(&mut self) {
+        self.clear_detector();
         for (_frame, tex) in self.imports.drain(..) {
             self.gl.delete_texture(tex);
         }
@@ -246,7 +258,7 @@ impl Renderer {
 
     pub fn set_strength(&mut self, strength: i32) {
         // At zero strength we may have cached only the original, even on a static scene.
-        if self.strength == 0 && strength != 0 {
+        if (self.strength == 0) != (strength == 0) {
             self.mark_dirty();
         }
         self.strength = strength;
@@ -743,6 +755,8 @@ impl Renderer {
         };
 
         if self.dirty {
+            // The pool may recycle the previous result during this paint.
+            self.result_tex = None;
             self.gl.active_texture(glow::TEXTURE0);
             self.bind_image(input_tex);
             if shared.is_none() {
@@ -1048,55 +1062,38 @@ impl Renderer {
                 .uniform_2_f32(Some(&loc), canvas.width as f32, canvas.height as f32);
         }
 
-        let cw = canvas.width as f32;
-        let ch = canvas.height as f32;
-        let margin = 16.0_f32.min(cw.min(ch) * 0.05);
-        let draw = |t: &OsdTexture, alpha: f32, corner: Option<HudCorner>, center: bool| {
-            let tw = t.width as f32;
-            let th = t.height as f32;
-            let scale = (ch / 1440.)
-                .clamp(1., 1.5)
-                .min((cw - 2. * margin) / tw)
-                .min((ch - 2. * margin) / th);
-            let (w, h) = ((tw * scale).round(), (th * scale).round());
-            let (x, y) = match corner {
-                Some(HudCorner::TopLeft) => (margin, margin),
-                Some(HudCorner::TopRight) => (cw - w - margin, margin),
-                Some(HudCorner::BottomLeft) => (margin, ch - h - margin),
-                Some(HudCorner::BottomRight) => (cw - w - margin, ch - h - margin),
-                None if center => ((cw - w) / 2., (ch - h) / 2.),
-                None => (
-                    (cw - w) / 2.,
-                    if show_hud && matches!(hud_corner, HudCorner::TopLeft | HudCorner::TopRight) {
-                        ch - h - margin
-                    } else {
-                        margin
-                    },
-                ),
-            };
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(t.tex));
-            self.gl.uniform_4_f32(
-                self.gl.get_uniform_location(prog, "rect").as_ref(),
-                x.round(),
-                y.round(),
-                w,
-                h,
-            );
-            self.gl
-                .uniform_1_f32(self.gl.get_uniform_location(prog, "alpha").as_ref(), alpha);
+        let draw = |texture: &OsdTexture, rect: overlay::Rect, alpha: f32| {
+            let [x, y, w, h] = rect;
+            if w <= 0.0 || h <= 0.0 {
+                return;
+            }
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(texture.tex));
+            if let Some(loc) = self.gl.get_uniform_location(prog, "rect") {
+                self.gl.uniform_4_f32(Some(&loc), x, y, w, h);
+            }
+            if let Some(loc) = self.gl.get_uniform_location(prog, "alpha") {
+                self.gl.uniform_1_f32(Some(&loc), alpha);
+            }
             self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         };
-        if let Some(t) = &self.help_tex {
-            draw(t, 1., None, true);
+        if let Some(help) = &self.help_tex {
+            let (cw, ch) = (canvas.width as f32, canvas.height as f32);
+            let margin = (16.0 * self.osd_scale).min(cw.min(ch) * 0.05);
+            let (tw, th) = (help.width as f32, help.height as f32);
+            let scale = self.osd_scale.min((cw - 2.0 * margin) / tw)
+                .min((ch - 2.0 * margin) / th);
+            let (w, h) = ((tw * scale).floor(), (th * scale).floor());
+            draw(help, [((cw - w) * 0.5).floor(), ((ch - h) * 0.5).floor(), w, h], 1.0);
         } else {
-            if show_hud {
-                if let Some(h) = &self.hud_tex {
-                    draw(h, 1., Some(hud_corner), false);
-                }
-            }
-            if toast_alpha > 0.01 {
-                if let Some(t) = &self.toast_tex {
-                    draw(t, toast_alpha, None, false);
+            let hud = self.hud_tex.as_ref().filter(|_| show_hud);
+            let toast = self.toast_tex.as_ref().filter(|_| toast_alpha > 0.01);
+            let size = |t: &OsdTexture| Size2D::new(t.width, t.height);
+            let (card, notice) = overlay::layout(
+                canvas, self.osd_scale, hud_corner, hud.map(size), toast.map(size),
+            );
+            for (texture, rect, alpha) in [(hud, card, 1.0), (toast, notice, toast_alpha)] {
+                if let (Some(texture), Some(rect)) = (texture, rect) {
+                    draw(texture, rect, alpha);
                 }
             }
         }

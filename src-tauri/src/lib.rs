@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, State};
 use viewer::{ViewerCommand, ViewerEvent, ViewerLaunchSpec, ViewerSource};
 
-pub const FPS_OPTIONS: [u32; 7] = [30, 60, 15, 90, 120, 144, 160];
+pub const FPS_OPTIONS: [u32; 8] = [30, 60, 15, 90, 120, 144, 160, 0];
 
 struct ActiveViewer {
     child: Child,
@@ -178,6 +178,7 @@ fn update_config(state: State<AppState>, mut config: AppConfig) -> Result<AppCon
         config.selected = 0;
     }
     config.amount = config.amount.clamp(0, 100);
+    config.normalize_frame_rates();
     save_config(&config)?;
     *state.config.lock().unwrap() = config.clone();
     Ok(config)
@@ -380,7 +381,7 @@ fn launch_viewer(
     }
 
     let cfg = state.config.lock().unwrap().clone();
-    let fps = *FPS_OPTIONS.get(cfg.fps_index).unwrap_or(&120);
+    let fps = *FPS_OPTIONS.get(cfg.fps_index).unwrap_or(&0);
 
     let source = match request {
         LaunchRequest::Window { window_id } => {
@@ -433,6 +434,9 @@ fn launch_viewer(
         selected: cfg.selected,
         strength: cfg.amount,
         fps,
+        min_fps: cfg.min_fps,
+        screenshots_dir: cfg.screenshots_dir,
+        screenshot_template: cfg.screenshot_template,
         fullscreen: cfg.full,
         auto_skip_launcher: cfg.auto_skip_launcher,
         launcher_size_ratio: cfg.launcher_size_ratio,

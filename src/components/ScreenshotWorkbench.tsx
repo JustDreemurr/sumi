@@ -36,6 +36,12 @@ export function ScreenshotWorkbench({
   const [rendering, setRendering] = useState(false);
   const [glError, setGlError] = useState<string | null>(null);
   const runSeqRef = useRef(0);
+  const viewRef = useRef({ strength, split, zoom, pan });
+
+  const present = (engine: WebGLPreviewEngine) => {
+    const view = viewRef.current;
+    engine.present(view.strength, view.split, view.zoom, view.pan.x, view.pan.y);
+  };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -57,9 +63,14 @@ export function ScreenshotWorkbench({
       const rect = canvas.getBoundingClientRect();
       canvas.width = Math.max(2, Math.round(rect.width * dpr));
       canvas.height = Math.max(2, Math.round(rect.height * dpr));
-      engine.uploadImage(img);
-      setLoaded(true);
+      try {
+        engine.uploadImage(img);
+        setLoaded(true);
+      } catch (error) {
+        setGlError(error instanceof Error ? error.message : "原图上传失败");
+      }
     };
+    img.onerror = () => setGlError("无法解码预览图片");
     img.src = preview.data_url;
 
     const ro = new ResizeObserver(() => {
@@ -70,15 +81,18 @@ export function ScreenshotWorkbench({
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
-        engine.present(strength, split, zoom, pan.x, pan.y);
+        present(engine);
       }
     });
     ro.observe(canvas);
 
     return () => {
+      ++runSeqRef.current;
+      img.onload = img.onerror = null;
       ro.disconnect();
       engine.dispose();
       engineRef.current = null;
+      setRendering(false);
       setLoaded(false);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -88,12 +102,17 @@ export function ScreenshotWorkbench({
     const engine = engineRef.current;
     if (!engine || !loaded) return;
     const seq = ++runSeqRef.current;
+    setGlError(null);
     setRendering(true);
     void engine
       .runChain(steps, targetSize)
       .then(() => {
         if (runSeqRef.current !== seq) return;
-        engine.present(strength, split, zoom, pan.x, pan.y);
+        present(engine);
+      })
+      .catch((error: unknown) => {
+        if (runSeqRef.current !== seq) return;
+        setGlError(error instanceof Error ? error.message : "滤镜预览失败");
       })
       .finally(() => {
         if (runSeqRef.current === seq) setRendering(false);
@@ -102,9 +121,9 @@ export function ScreenshotWorkbench({
   }, [steps, targetSize, loaded]);
 
   useEffect(() => {
+    viewRef.current = { strength, split, zoom, pan };
     const engine = engineRef.current;
-    if (!engine || !loaded) return;
-    engine.present(strength, split, zoom, pan.x, pan.y);
+    if (engine && loaded) present(engine);
   }, [strength, split, zoom, pan, loaded]);
 
   const updateSplitFromClientX = (clientX: number) => {
@@ -176,12 +195,14 @@ export function ScreenshotWorkbench({
           } else if (panning && zoom > 1) {
             const rect = containerRef.current?.getBoundingClientRect();
             if (!rect) return;
-            const dx = (e.clientX - panOrigin.current.x) / (rect.width * zoom);
-            const dy = (e.clientY - panOrigin.current.y) / (rect.height * zoom);
-            const lim = (1 - 1 / zoom) * 0.5;
+            const fit = engineRef.current?.viewScale() ?? { x: 1, y: 1 };
+            const dx = ((e.clientX - panOrigin.current.x) * fit.x) / (rect.width * zoom);
+            const dy = ((e.clientY - panOrigin.current.y) * fit.y) / (rect.height * zoom);
+            const limX = Math.max(0, (1 - fit.x / zoom) * 0.5);
+            const limY = Math.max(0, (1 - fit.y / zoom) * 0.5);
             setPan({
-              x: Math.max(-lim, Math.min(lim, panOrigin.current.px - dx)),
-              y: Math.max(-lim, Math.min(lim, panOrigin.current.py - dy)),
+              x: Math.max(-limX, Math.min(limX, panOrigin.current.px - dx)),
+              y: Math.max(-limY, Math.min(limY, panOrigin.current.py - dy)),
             });
           }
         }}
@@ -201,12 +222,11 @@ export function ScreenshotWorkbench({
         }}
         className="relative h-[220px] w-full overflow-hidden rounded-lg border border-border bg-zinc-950"
       >
-        {glError ? (
-          <div className="flex h-full items-center justify-center text-xs text-destructive">
+        <canvas ref={canvasRef} className="block h-full w-full" />
+        {glError && (
+          <div role="alert" className="absolute inset-0 z-20 flex items-center justify-center bg-zinc-950 p-4 text-center text-xs text-zinc-200">
             {glError}
           </div>
-        ) : (
-          <canvas ref={canvasRef} className="block h-full w-full" />
         )}
 
         <Badge
