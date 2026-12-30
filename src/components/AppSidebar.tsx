@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { startWindowDragging } from "@/lib/tauri";
 import type { SourceTab } from "@/components/SourceStage";
 import type { Profile, SystemCapabilities } from "@/types/sumi";
 
@@ -74,9 +75,16 @@ export function AppSidebar({
 
   return (
     <aside className="flex h-full w-[238px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
-      {/* Brand Header */}
-      <div className="flex h-14 items-center justify-between border-b border-sidebar-border px-4">
-        <div className="flex items-center gap-2.5">
+      {/* Brand Header (Draggable Titlebar Region) */}
+      <div
+        data-tauri-drag-region
+        onMouseDown={(e) => {
+          if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+          void startWindowDragging();
+        }}
+        className="flex h-14 items-center justify-between border-b border-sidebar-border px-4"
+      >
+        <div data-tauri-drag-region className="flex items-center gap-2.5">
           <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-xs">
             <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none">
               <circle cx="12" cy="12" r="8.5" stroke="currentColor" strokeWidth="2" />

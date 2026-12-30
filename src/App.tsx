@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { MotionConfig } from "framer-motion";
-import { ArrowUpRight, SlidersHorizontal, Square } from "lucide-react";
+import {
+  ArrowUpRight,
+  Copy,
+  Minus,
+  SlidersHorizontal,
+  Square,
+  X,
+} from "lucide-react";
 import { toast } from "sonner";
 import { AppSidebar } from "@/components/AppSidebar";
 import { ChainStudioModal } from "@/components/ChainStudioModal";
@@ -9,10 +16,12 @@ import { PipelineRibbon } from "@/components/PipelineRibbon";
 import { SourceStage, type SourceTab } from "@/components/SourceStage";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Separator } from "@/components/ui/separator";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   applyLiveProfile,
+  closeWindow,
   copyToClipboard,
   exportProfileToFile,
   getConfig,
@@ -21,12 +30,16 @@ import {
   launchViewer,
   listMonitors,
   listWindows,
+  minimizeWindow,
   pickFile,
   pickSaveFile,
   readImagePreview,
   resumeLiveViewer,
+  startWindowDragging,
   stopLiveViewer,
   subscribeViewerEvents,
+  subscribeWindowMaximized,
+  toggleMaximizeWindow,
   updateConfig,
 } from "@/lib/tauri";
 import type {
@@ -58,6 +71,7 @@ const TAB_TITLES: Record<SourceTab, { title: string; subtitle: string }> = {
 
 export default function App() {
   const [darkMode, setDarkMode] = useState(true);
+  const [isMaximized, setIsMaximized] = useState(false);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [caps, setCaps] = useState<SystemCapabilities | null>(null);
   const [windows, setWindows] = useState<WindowInfo[]>([]);
@@ -80,6 +94,16 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle("dark", darkMode);
   }, [darkMode]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void subscribeWindowMaximized(setIsMaximized).then((u) => {
+      unlisten = u;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
 
   const persistConfig = useCallback(async (next: AppConfig) => {
     setConfig(next);
@@ -382,7 +406,11 @@ export default function App() {
   return (
     <MotionConfig reducedMotion="user">
       <TooltipProvider delayDuration={200}>
-        <div className="flex h-full w-full overflow-hidden bg-background text-foreground">
+        <div
+          className={`flex h-full w-full overflow-hidden bg-background text-foreground ${
+            isMaximized ? "" : "border border-border"
+          }`}
+        >
           {/* shadcn/ui Studio Sidebar */}
           <AppSidebar
             activeTab={activeTab}
@@ -402,18 +430,38 @@ export default function App() {
 
           {/* Main Workspace */}
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-            {/* Top Command Bar */}
-            <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border bg-background/95 px-6 backdrop-blur-sm">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2.5">
-                  <h2 className="truncate text-sm font-semibold tracking-tight">
+            {/* Top Command Bar + Frameless Window Controls */}
+            <header
+              data-tauri-drag-region
+              onDoubleClick={(e) => {
+                if ((e.target as HTMLElement).closest("button")) return;
+                void toggleMaximizeWindow().then(setIsMaximized);
+              }}
+              onMouseDown={(e) => {
+                if (e.button !== 0) return;
+                if ((e.target as HTMLElement).closest("button")) return;
+                if (e.detail === 1) {
+                  void startWindowDragging();
+                }
+              }}
+              className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border bg-background/95 pr-3 pl-6 backdrop-blur-sm"
+            >
+              <div data-tauri-drag-region className="min-w-0">
+                <div data-tauri-drag-region className="flex items-center gap-2.5">
+                  <h2
+                    data-tauri-drag-region
+                    className="truncate text-sm font-semibold tracking-tight"
+                  >
                     {headerMeta.title}
                   </h2>
                   <Badge variant="secondary" className="hidden sm:inline-flex">
                     {currentProfile.name}
                   </Badge>
                 </div>
-                <p className="truncate text-[11.5px] text-muted-foreground">
+                <p
+                  data-tauri-drag-region
+                  className="truncate text-[11.5px] text-muted-foreground"
+                >
                   {headerMeta.subtitle}
                 </p>
               </div>
@@ -451,6 +499,43 @@ export default function App() {
                     </Button>
                   </>
                 )}
+
+                <Separator orientation="vertical" className="mx-1 h-5" />
+
+                {/* Integrated Frameless Window Controls */}
+                <div className="flex items-center gap-0.5">
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    aria-label="最小化窗口"
+                    onClick={() => void minimizeWindow()}
+                    className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </Button>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    aria-label={isMaximized ? "还原窗口" : "最大化窗口"}
+                    onClick={() => void toggleMaximizeWindow().then(setIsMaximized)}
+                    className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                  >
+                    {isMaximized ? (
+                      <Copy className="h-3 w-3" />
+                    ) : (
+                      <Square className="h-3 w-3" />
+                    )}
+                  </Button>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    aria-label="关闭窗口"
+                    onClick={() => void closeWindow()}
+                    className="h-7 w-7 text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
               </div>
             </header>
 

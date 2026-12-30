@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type {
@@ -155,6 +156,44 @@ export async function copyToClipboard(text: string): Promise<void> {
   } else if (navigator.clipboard) {
     await navigator.clipboard.writeText(text);
   }
+}
+
+export async function startWindowDragging(): Promise<void> {
+  if (!isTauriEnv()) return;
+  await getCurrentWindow().startDragging();
+}
+
+export async function minimizeWindow(): Promise<void> {
+  if (!isTauriEnv()) return;
+  await getCurrentWindow().minimize();
+}
+
+export async function toggleMaximizeWindow(): Promise<boolean> {
+  if (!isTauriEnv()) return false;
+  const win = getCurrentWindow();
+  await win.toggleMaximize();
+  return win.isMaximized();
+}
+
+export async function isWindowMaximized(): Promise<boolean> {
+  if (!isTauriEnv()) return false;
+  return getCurrentWindow().isMaximized();
+}
+
+export async function closeWindow(): Promise<void> {
+  if (!isTauriEnv()) return;
+  await getCurrentWindow().close();
+}
+
+export async function subscribeWindowMaximized(
+  onChange: (maximized: boolean) => void
+): Promise<UnlistenFn | null> {
+  if (!isTauriEnv()) return null;
+  const win = getCurrentWindow();
+  onChange(await win.isMaximized());
+  return win.onResized(async () => {
+    onChange(await win.isMaximized());
+  });
 }
 
 export async function subscribeViewerEvents(handlers: {
