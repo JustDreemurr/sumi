@@ -1,6 +1,7 @@
 import { motion } from "framer-motion";
-import { Maximize2, Monitor } from "lucide-react";
+import { Activity, Maximize2, Monitor } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
@@ -33,7 +34,25 @@ interface ControlDockProps {
 
   fullscreen: boolean;
   onFullscreenChange: (v: boolean) => void;
+
+  showFpsOverlay: boolean;
+  onShowFpsOverlayChange: (v: boolean) => void;
+
+  fpsOverlayPosition: "top-left" | "top-right" | "bottom-left" | "bottom-right";
+  onFpsOverlayPositionChange: (
+    v: "top-left" | "top-right" | "bottom-left" | "bottom-right"
+  ) => void;
 }
+
+const HUD_CORNERS: {
+  id: "top-left" | "top-right" | "bottom-left" | "bottom-right";
+  label: string;
+}[] = [
+  { id: "top-left", label: "左上" },
+  { id: "top-right", label: "右上" },
+  { id: "bottom-left", label: "左下" },
+  { id: "bottom-right", label: "右下" },
+];
 
 const ORDERED_FPS: { idx: number; fps: number }[] = [
   { idx: 2, fps: 15 },
@@ -55,6 +74,10 @@ export function ControlDock({
   onFpsIndexChange,
   fullscreen,
   onFullscreenChange,
+  showFpsOverlay,
+  onShowFpsOverlayChange,
+  fpsOverlayPosition,
+  onFpsOverlayPositionChange,
 }: ControlDockProps) {
   return (
     <Card className="flex flex-col">
@@ -154,6 +177,39 @@ export function ControlDock({
             onCheckedChange={onFullscreenChange}
             aria-label="启动时全屏显示"
           />
+        </div>
+
+        {/* Real-time FPS Overlay Monitor */}
+        <div className="space-y-2 rounded-lg border border-border bg-muted/25 px-3 py-2.5">
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-2 text-xs font-medium">
+              <Activity className="h-3.5 w-3.5 text-emerald-500" />
+              游戏内帧率监控叠加层
+            </span>
+            <Switch
+              checked={showFpsOverlay}
+              onCheckedChange={onShowFpsOverlayChange}
+              aria-label="启用游戏内帧率监控叠加层"
+            />
+          </div>
+          {showFpsOverlay && (
+            <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-2">
+              <span className="text-[11px] text-muted-foreground">叠加位置（Shift+F8 切角）</span>
+              <div className="flex items-center gap-1">
+                {HUD_CORNERS.map((c) => (
+                  <Button
+                    key={c.id}
+                    size="sm"
+                    variant={fpsOverlayPosition === c.id ? "default" : "outline"}
+                    onClick={() => onFpsOverlayPositionChange(c.id)}
+                    className="h-6 px-2 text-[11px]"
+                  >
+                    {c.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </CardContent>
     </Card>

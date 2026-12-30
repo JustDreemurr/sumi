@@ -18,6 +18,8 @@ pub struct AppConfig {
     pub steam_id: String,
     pub auto_skip_launcher: bool,
     pub launcher_size_ratio: u32,
+    pub show_fps_overlay: bool,
+    pub fps_overlay_position: String,
     pub display_migration: bool,
 }
 
@@ -36,6 +38,8 @@ impl Default for AppConfig {
             steam_id: "412830".into(),
             auto_skip_launcher: true,
             launcher_size_ratio: 80,
+            show_fps_overlay: true,
+            fps_overlay_position: "top-right".into(),
             display_migration: true,
         }
     }

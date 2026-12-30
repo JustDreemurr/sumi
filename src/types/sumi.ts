@@ -30,6 +30,8 @@ export interface AppConfig {
   steam_id: string;
   auto_skip_launcher: boolean;
   launcher_size_ratio: number;
+  show_fps_overlay: boolean;
+  fps_overlay_position: "top-left" | "top-right" | "bottom-left" | "bottom-right";
   display_migration: boolean;
 }
 

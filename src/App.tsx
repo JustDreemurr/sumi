@@ -624,6 +624,14 @@ export default function App() {
                       onFpsIndexChange={(idx) => void persistConfig({ ...config, fps_index: idx })}
                       fullscreen={config.full}
                       onFullscreenChange={(v) => void persistConfig({ ...config, full: v })}
+                      showFpsOverlay={config.show_fps_overlay}
+                      onShowFpsOverlayChange={(v) =>
+                        void persistConfig({ ...config, show_fps_overlay: v })
+                      }
+                      fpsOverlayPosition={config.fps_overlay_position}
+                      onFpsOverlayPositionChange={(pos) =>
+                        void persistConfig({ ...config, fps_overlay_position: pos })
+                      }
                     />
                   </div>
                 </div>
@@ -638,7 +646,8 @@ export default function App() {
                     <Hotkey k="F4/F5" label="强度" />
                     <Hotkey k="F6" label="截图" />
                     <Hotkey k="F7" label="实时编排" />
-                    <Hotkey k="F8" label="帧率" />
+                    <Hotkey k="F8" label="帧率监控" />
+                    <Hotkey k="Shift+F8" label="监控位置" />
                     <Hotkey k="F9" label="直通/缩放" />
                     <Hotkey k="F11" label="全屏" />
                     <Hotkey k="F12" label="返回" />

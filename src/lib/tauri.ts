@@ -51,6 +51,8 @@ const fallbackConfig: AppConfig = {
   steam_id: "412830",
   auto_skip_launcher: true,
   launcher_size_ratio: 80,
+  show_fps_overlay: true,
+  fps_overlay_position: "top-right",
   display_migration: true,
 };
 

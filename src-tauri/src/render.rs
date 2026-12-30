@@ -1,7 +1,7 @@
 use crate::capture::CpuFrame;
 use crate::chain::{Size2D, Step, KIND_DENOISE};
 use crate::gpu::SharedFrame;
-use crate::osd::{OsdBitmap, OsdRenderer};
+use crate::osd::{OsdBitmap, OsdRenderer, PerfHudData};
 use crate::shaders::{CNN, DISPLAY_SHADER, EFFECT_SHADER, HEADER, OSD_FRAGMENT, OSD_VERTEX, SHUFFLE, VERTEX};
 use glow::HasContext;
 use std::sync::Arc;
@@ -31,6 +31,25 @@ struct OsdTexture {
     tex: glow::Texture,
     width: u32,
     height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl HudCorner {
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "top-left" => Self::TopLeft,
+            "bottom-left" => Self::BottomLeft,
+            "bottom-right" => Self::BottomRight,
+            _ => Self::TopRight,
+        }
+    }
 }
 
 pub struct Renderer {
@@ -139,6 +158,19 @@ impl Renderer {
             }
             if let Some(t) = text {
                 if let Some(bmp) = self.osd.render_pill(t, 14.0) {
+                    self.hud_tex = self.upload_osd(&bmp);
+                }
+            }
+        }
+    }
+
+    pub fn set_perf_hud(&mut self, data: Option<&PerfHudData<'_>>) {
+        unsafe {
+            if let Some(old) = self.hud_tex.take() {
+                self.gl.delete_texture(old.tex);
+            }
+            if let Some(d) = data {
+                if let Some(bmp) = self.osd.render_perf_hud(d) {
                     self.hud_tex = self.upload_osd(&bmp);
                 }
             }
@@ -458,6 +490,7 @@ impl Renderer {
         shared: &mut Option<SharedFrame>,
         toast_alpha: f32,
         show_hud: bool,
+        hud_corner: HudCorner,
     ) {
         if self.error.is_some() {
             return;
@@ -473,7 +506,7 @@ impl Renderer {
             .map(|g| g.size)
             .unwrap_or_else(|| frame.size());
         if src_size.is_empty() || canvas.is_empty() {
-            self.draw_osd(canvas, toast_alpha, show_hud);
+            self.draw_osd(canvas, toast_alpha, show_hud, hud_corner);
             return;
         }
 
@@ -659,10 +692,16 @@ impl Renderer {
         self.gl.use_program(None);
         self.gl.bind_vertex_array(None);
 
-        self.draw_osd(canvas, toast_alpha, show_hud);
+        self.draw_osd(canvas, toast_alpha, show_hud, hud_corner);
     }
 
-    unsafe fn draw_osd(&mut self, canvas: Size2D, toast_alpha: f32, show_hud: bool) {
+    unsafe fn draw_osd(
+        &mut self,
+        canvas: Size2D,
+        toast_alpha: f32,
+        show_hud: bool,
+        hud_corner: HudCorner,
+    ) {
         if toast_alpha <= 0.01 && !show_hud {
             return;
         }
@@ -703,10 +742,33 @@ impl Renderer {
         if show_hud {
             if let Some(ref h) = self.hud_tex {
                 self.gl.bind_texture(glow::TEXTURE_2D, Some(h.tex));
-                let y = (canvas.height as f32 - h.height as f32 - 20.0).max(0.0);
+                let margin = 18.0f32;
+                let toast_offset = if toast_alpha > 0.01 {
+                    self.toast_tex
+                        .as_ref()
+                        .map(|t| t.height as f32 + 12.0)
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let (x, y) = match hud_corner {
+                    HudCorner::TopLeft => (margin, margin + toast_offset),
+                    HudCorner::TopRight => (
+                        (canvas.width as f32 - h.width as f32 - margin).max(margin),
+                        margin,
+                    ),
+                    HudCorner::BottomLeft => (
+                        margin,
+                        (canvas.height as f32 - h.height as f32 - margin).max(margin),
+                    ),
+                    HudCorner::BottomRight => (
+                        (canvas.width as f32 - h.width as f32 - margin).max(margin),
+                        (canvas.height as f32 - h.height as f32 - margin).max(margin),
+                    ),
+                };
                 if let Some(loc) = self.gl.get_uniform_location(prog, "rect") {
                     self.gl
-                        .uniform_4_f32(Some(&loc), 20.0, y, h.width as f32, h.height as f32);
+                        .uniform_4_f32(Some(&loc), x, y, h.width as f32, h.height as f32);
                 }
                 if let Some(loc) = self.gl.get_uniform_location(prog, "alpha") {
                     self.gl.uniform_1_f32(Some(&loc), 0.96);

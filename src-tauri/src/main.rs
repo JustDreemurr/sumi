@@ -61,6 +61,8 @@ fn main() {
             fullscreen: cfg.full,
             auto_skip_launcher: cfg.auto_skip_launcher,
             launcher_size_ratio: cfg.launcher_size_ratio,
+            show_fps_overlay: cfg.show_fps_overlay,
+            fps_overlay_position: cfg.fps_overlay_position,
             ipc: false,
         };
         if let Err(e) = run_viewer(spec) {
@@ -86,6 +88,8 @@ fn main() {
             fullscreen: cfg.full,
             auto_skip_launcher: false,
             launcher_size_ratio: cfg.launcher_size_ratio,
+            show_fps_overlay: cfg.show_fps_overlay,
+            fps_overlay_position: cfg.fps_overlay_position,
             ipc: false,
         };
         if let Err(e) = run_viewer(spec) {
@@ -126,6 +130,8 @@ fn main() {
             fullscreen: cfg.full,
             auto_skip_launcher: cfg.auto_skip_launcher,
             launcher_size_ratio: cfg.launcher_size_ratio,
+            show_fps_overlay: cfg.show_fps_overlay,
+            fps_overlay_position: cfg.fps_overlay_position,
             ipc: false,
         };
         if let Err(e) = run_viewer(spec) {

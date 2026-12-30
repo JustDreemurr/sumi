@@ -2,8 +2,10 @@ use crate::capture::{CpuFrame, GrabResult, Source, WindowRole};
 use crate::chain::{Profile, Size2D};
 use crate::config::{load_config, save_config};
 use crate::gpu::SharedFrame;
-use crate::render::Renderer;
-use crate::x11_ffi::{XKeysymToKeycode, Window};
+use crate::osd::PerfHudData;
+use crate::render::{HudCorner, Renderer};
+use crate::x11_ffi::{Window, XKeysymToKeycode};
+use std::collections::VecDeque;
 use glutin::config::{Api, ConfigTemplateBuilder};
 use glutin::context::{
     ContextApi, ContextAttributesBuilder, GlProfile, PossiblyCurrentContext, Version,
@@ -58,7 +60,15 @@ pub struct ViewerLaunchSpec {
     pub auto_skip_launcher: bool,
     #[serde(default = "default_ratio")]
     pub launcher_size_ratio: u32,
+    #[serde(default = "default_true")]
+    pub show_fps_overlay: bool,
+    #[serde(default = "default_hud_pos")]
+    pub fps_overlay_position: String,
     pub ipc: bool,
+}
+
+fn default_hud_pos() -> String {
+    "top-right".into()
 }
 
 fn default_true() -> bool {
@@ -158,6 +168,8 @@ struct ViewerApp {
     compare: bool,
     paused_for_editor: bool,
     show_hud: bool,
+    hud_corner: HudCorner,
+    shift_down: bool,
 
     virtual_target: Size2D,
     stage_override: StageOverride,
@@ -173,6 +185,12 @@ struct ViewerApp {
     next_housekeeping: Instant,
     next_scan: Instant,
     stats_at: Instant,
+    hud_at: Instant,
+    last_frame_at: Option<Instant>,
+    frametimes: VecDeque<f32>,
+    cached_cap_fps: u32,
+    cached_ren_fps: u32,
+    cached_swp_fps: u32,
     empty_since: Option<Instant>,
     had_image: bool,
     captured: u64,
@@ -245,6 +263,8 @@ impl ViewerApp {
         let now = Instant::now();
         let period = Duration::from_nanos(1_000_000_000 / spec.fps.max(1) as u64);
         let selected = spec.selected.min(spec.profiles.len().saturating_sub(1));
+        let show_hud = spec.show_fps_overlay;
+        let hud_corner = HudCorner::from_str(&spec.fps_overlay_position);
 
         Ok(Self {
             profiles: spec.profiles.clone(),
@@ -258,7 +278,9 @@ impl ViewerApp {
             shared: None,
             compare: false,
             paused_for_editor: false,
-            show_hud: false,
+            show_hud,
+            hud_corner,
+            shift_down: false,
             virtual_target,
             stage_override: StageOverride::Auto,
             in_launcher_mode: start_in_launcher,
@@ -271,6 +293,12 @@ impl ViewerApp {
             next_housekeeping: now,
             next_scan: now,
             stats_at: now,
+            hud_at: now,
+            last_frame_at: None,
+            frametimes: VecDeque::with_capacity(64),
+            cached_cap_fps: 0,
+            cached_ren_fps: 0,
+            cached_swp_fps: 0,
             empty_since: None,
             had_image: false,
             captured: 0,
@@ -417,9 +445,10 @@ impl ViewerApp {
             }
         }
 
-        // Update stats every 1s
+        // Update stats every 1s & refresh sparkline HUD at 4 Hz (250 ms)
         let dt = now.duration_since(self.stats_at).as_secs_f64();
-        if dt >= 1.0 {
+        let hud_due = self.show_hud && now.duration_since(self.hud_at) >= Duration::from_millis(250);
+        if dt >= 1.0 || hud_due {
             let src_sz = self.source_size();
             let (dst_sz, using_gpu, rendered_now) = if let Some(ref gl) = self.gl_state {
                 let win_sz = gl.window.inner_size();
@@ -442,39 +471,88 @@ impl ViewerApp {
             } else {
                 "图片"
             };
-            let cap_fps = (self.captured as f64 / dt).round() as u32;
-            let ren_fps = ((rendered_now.saturating_sub(self.last_render)) as f64 / dt).round() as u32;
-            let swp_fps = (self.swaps as f64 / dt).round() as u32;
-            let line = format!(
-                "{backend}  ·  {}×{} → {}×{}  ·  采集 {cap_fps}  渲染 {ren_fps}  提交 {swp_fps} FPS",
-                src_sz.width, src_sz.height, dst_sz.width, dst_sz.height
-            );
-            if self.trace {
-                eprintln!("Sumi: {line}");
-            }
-            if self.show_hud {
-                if let Some(ref mut gl) = self.gl_state {
-                    gl.renderer.set_hud_text(Some(&line));
-                    gl.window.request_redraw();
+
+            if dt >= 1.0 {
+                self.cached_cap_fps = (self.captured as f64 / dt).round() as u32;
+                self.cached_ren_fps =
+                    ((rendered_now.saturating_sub(self.last_render)) as f64 / dt).round() as u32;
+                self.cached_swp_fps = (self.swaps as f64 / dt).round() as u32;
+
+                if self.trace {
+                    let line = format!(
+                        "{backend}  ·  {}×{} → {}×{}  ·  采集 {}  渲染 {}  提交 {} FPS",
+                        src_sz.width,
+                        src_sz.height,
+                        dst_sz.width,
+                        dst_sz.height,
+                        self.cached_cap_fps,
+                        self.cached_ren_fps,
+                        self.cached_swp_fps
+                    );
+                    eprintln!("Sumi: {line}");
                 }
+                emit_ipc(
+                    self.spec.ipc,
+                    &ViewerEvent::Stats {
+                        backend: backend.into(),
+                        src_w: src_sz.width,
+                        src_h: src_sz.height,
+                        dst_w: dst_sz.width,
+                        dst_h: dst_sz.height,
+                        capture_fps: self.cached_cap_fps,
+                        render_fps: self.cached_ren_fps,
+                        swap_fps: self.cached_swp_fps,
+                    },
+                );
+                self.last_render = rendered_now;
+                self.captured = 0;
+                self.swaps = 0;
+                self.stats_at = now;
             }
-            emit_ipc(
-                self.spec.ipc,
-                &ViewerEvent::Stats {
-                    backend: backend.into(),
+
+            if self.show_hud && (hud_due || dt >= 1.0) {
+                let samples: Vec<f32> = self.frametimes.iter().copied().collect();
+                let (avg_ms, low_fps) = compute_frametime_stats(&samples);
+                let live_fps = if avg_ms > 0.1 && self.cached_ren_fps > 0 {
+                    self.cached_ren_fps
+                } else if avg_ms > 0.1 {
+                    (1000.0 / avg_ms).round() as u32
+                } else {
+                    self.cached_ren_fps
+                };
+                let stage_label = if self.in_launcher_mode {
+                    "启动器直通"
+                } else if self.compare {
+                    "分屏对比"
+                } else {
+                    "滤镜缩放"
+                };
+                let profile_name = self
+                    .profiles
+                    .get(self.selected)
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("原图");
+                let hud_data = PerfHudData {
+                    render_fps: live_fps,
+                    capture_fps: self.cached_cap_fps,
+                    swap_fps: self.cached_swp_fps,
+                    one_pct_low_fps: low_fps,
+                    frametime_ms: avg_ms,
+                    backend,
+                    stage_label,
                     src_w: src_sz.width,
                     src_h: src_sz.height,
                     dst_w: dst_sz.width,
                     dst_h: dst_sz.height,
-                    capture_fps: cap_fps,
-                    render_fps: ren_fps,
-                    swap_fps: swp_fps,
-                },
-            );
-            self.last_render = rendered_now;
-            self.captured = 0;
-            self.swaps = 0;
-            self.stats_at = now;
+                    profile_name,
+                    frametimes_ms: &samples,
+                };
+                if let Some(ref mut gl) = self.gl_state {
+                    gl.renderer.set_perf_hud(Some(&hud_data));
+                    gl.window.request_redraw();
+                }
+                self.hud_at = now;
+            }
         }
 
         // Request redraw while toast is fading
@@ -779,14 +857,23 @@ impl ViewerApp {
                 true
             }
             KeyCode::F8 => {
-                self.show_hud = !self.show_hud;
-                if self.show_hud {
-                    if let Some(ref mut gl) = self.gl_state {
-                        gl.renderer.set_hud_text(Some("正在统计帧率…"));
+                if self.shift_down && self.show_hud {
+                    self.hud_corner = match self.hud_corner {
+                        HudCorner::TopRight => HudCorner::TopLeft,
+                        HudCorner::TopLeft => HudCorner::BottomLeft,
+                        HudCorner::BottomLeft => HudCorner::BottomRight,
+                        HudCorner::BottomRight => HudCorner::TopRight,
+                    };
+                    if let Some(ref gl) = self.gl_state {
                         gl.window.request_redraw();
                     }
-                } else if let Some(ref gl) = self.gl_state {
-                    gl.window.request_redraw();
+                    self.show_toast("已切换帧率监控位置（Shift+F8）");
+                } else {
+                    self.show_hud = !self.show_hud;
+                    self.hud_at = Instant::now() - Duration::from_secs(1);
+                    if let Some(ref gl) = self.gl_state {
+                        gl.window.request_redraw();
+                    }
                 }
                 true
             }
@@ -1202,6 +1289,9 @@ impl ApplicationHandler for ViewerApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 let down = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
+                    if matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
+                        self.shift_down = down;
+                    }
                     let is_hotkey = matches!(
                         code,
                         KeyCode::F1
@@ -1245,16 +1335,34 @@ impl ApplicationHandler for ViewerApp {
             WindowEvent::RedrawRequested => {
                 let alpha = self.toast_alpha();
                 let show_hud = self.show_hud;
+                let hud_corner = self.hud_corner;
                 if let Some(ref mut gl) = self.gl_state {
                     let sz = gl.window.inner_size();
                     let canvas = Size2D::new(sz.width, sz.height);
                     unsafe {
                         let _ = gl.context.make_current(&gl.surface);
-                        gl.renderer
-                            .paint(canvas, &self.frame, &mut self.shared, alpha, show_hud);
+                        gl.renderer.paint(
+                            canvas,
+                            &self.frame,
+                            &mut self.shared,
+                            alpha,
+                            show_hud,
+                            hud_corner,
+                        );
                     }
                     let _ = gl.surface.swap_buffers(&gl.context);
                     if gl.renderer.rendered != self.last_swap {
+                        let now = Instant::now();
+                        if let Some(prev) = self.last_frame_at {
+                            let ms = now.duration_since(prev).as_secs_f32() * 1000.0;
+                            if ms > 0.2 && ms < 250.0 {
+                                if self.frametimes.len() >= 60 {
+                                    self.frametimes.pop_front();
+                                }
+                                self.frametimes.push_back(ms);
+                            }
+                        }
+                        self.last_frame_at = Some(now);
                         self.swaps += 1;
                         self.last_swap = gl.renderer.rendered;
                     }
@@ -1263,6 +1371,20 @@ impl ApplicationHandler for ViewerApp {
             _ => {}
         }
     }
+}
+
+fn compute_frametime_stats(samples: &[f32]) -> (f32, u32) {
+    if samples.is_empty() {
+        return (0.0, 0);
+    }
+    let sum: f32 = samples.iter().sum();
+    let avg = sum / samples.len() as f32;
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p99_idx = ((sorted.len() as f32) * 0.99).floor() as usize;
+    let p99_ms = sorted[p99_idx.min(sorted.len() - 1)].max(0.1);
+    let one_pct_low = (1000.0 / p99_ms).round() as u32;
+    (avg, one_pct_low)
 }
 
 pub fn run_viewer(spec: ViewerLaunchSpec) -> Result<(), String> {
