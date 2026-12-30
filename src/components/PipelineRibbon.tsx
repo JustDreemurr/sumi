@@ -72,23 +72,25 @@ export function PipelineRibbon({
             </>
           ) : (
             activeSteps.map((step, idx) => {
-              const meta = EFFECT_META[step.kind];
+              const meta = EFFECT_META[step.kind] ?? EFFECT_META[0];
               const out = est.sizes[idx + 1];
               const detail =
-                step.kind === 4 && meta.specs[0]
+                (step.kind === 4 || step.kind === 29 || step.kind === 31) && meta.specs[0]
                   ? `锐度 ${getParamVal(step, meta.specs[0]).toFixed(2)}`
-                  : step.kind === 8 && meta.specs[0]
-                    ? `抗振铃 ${getParamVal(step, meta.specs[0]).toFixed(2)}`
+                  : (step.kind === 8 || step.kind === 32) && meta.specs[meta.specs.length - 1]
+                    ? `抗振铃 ${getParamVal(step, meta.specs[meta.specs.length - 1]).toFixed(2)}`
                     : out
                       ? `${out.width}×${out.height}`
                       : "超限";
 
               const badgeVariant =
-                meta.category === "cnn"
+                meta.category === "vn_neural" ||
+                meta.category === "anime4k" ||
+                meta.category === "classic_neural"
                   ? "emerald"
                   : meta.category === "sharpen"
                     ? "amber"
-                    : meta.category === "resample"
+                    : meta.category === "spatial_sr" || meta.category === "resample"
                       ? "sky"
                       : "secondary";
 

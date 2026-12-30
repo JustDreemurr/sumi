@@ -1,13 +1,18 @@
 # Sumi 映窗 · Linux 视觉小说实时超分与着色器滤镜
 
-基于 **Tauri v2 + Rust + React + Framer Motion + OpenGL 3.3 Core** 重构的原生 Linux 视觉小说与游戏实时超分滤镜工作台。
+基于 **Tauri v2 + Rust + React + shadcn/ui + Framer Motion + OpenGL 3.3 Core** 构建的原生 Linux 视觉小说与游戏实时超分滤镜工作台。
 
 ## 核心特性
 
-- **原生 Rust + OpenGL 3.3 Core 渲染器**：支持零拷贝 `DRI3 + EGL DMA-BUF` 导入（`GL_EXT_EGL_image_storage`）与 `XGetImage` CPU 自动回退，内置 4 套 Anime4K S 卷积神经网络模型（16 层 GLSL）、AMD FidelityFX CAS、Bicubic、Nearest、Bilinear、Lanczos 6-tap 抗振铃、ImageAdjustment 10 项调色。
-- **独立虚拟显示器支持**：支持 `Gamescope` 硬件加速无头隔离运行与 `Xvfb + xauth` 隔离模式，自动转发键盘、鼠标与滚轮输入，兼容 Steam 启动项（`sumi-steam %command%`）。
-- **实时 WebGL2 截图对比工作台**：在「截图预览」标签内直接运行与原生渲染器完全一致的 10 项着色器管线，支持平滑拖拽左右分屏对比与 1×/2×/3× 细节放大镜。
-- **可视化滤镜编排器（支持 F7 实时热更新）**：支持丝滑拖拽排序、单步开关（保留参数）、全参数双控微调、实时分辨率流水线与 768 MiB 纹理池显存预估，兼容 Magpie JSON 导入与导出。
+- **原生 Rust + OpenGL 3.3 Core 多通道 MRT 渲染器**：支持零拷贝 `DRI3 + EGL DMA-BUF` 导入（`GL_EXT_EGL_image_storage`）与 `XGetImage` CPU 自动回退，内置 **46 款** Magpie 兼容滤镜与新兴视觉小说神经网络超分模型（均已通过 GLSL 330 core / WebGL2 ES 3.00 双重校验）：
+  - **新兴 VN / 动漫神经网络（×2）**：`ArtCNN_C4F16` / `ArtCNN_C4F16_DS`（去过锐）/ `ArtCNN_C4F16_DN`（降噪）、`CuNNy2 NVL`（`veryfast` / `fast` / `4x12 RGB` / `4x16 RGB`）、`k7_modernAnime_FHD_x2`（面向现代 1080p 动漫/视觉小说 → 4K 的 8 层 Real-ESRNet）。
+  - **Anime4K 全系与经典神经网络**：`Anime4K` S/M/L 放大与修复、`Anime4K_Upscale_GAN_x2_S`、`FSRCNNX` / `FSRCNNX_LineArt`、`ACNet`。
+  - **空间超分与高级重采样**：`AMD FSR 1.0`（`FSR_EASU` + `FSR_RCAS`）、`Snapdragon SGSR`、`CAS_Scaling`、`Jinc`（EWA 圆形重采样）、`SSimDownscaler`（结构保真下采样）、`Lanczos`、`Bicubic`、`Bilinear`、`Nearest`。
+  - **锐化、修复、抗锯齿与复古像素**：`CAS`、`AdaptiveSharpen`、`FineSharp`、`LumaSharpen`、`Deband`（去色带去断层）、`FXAA_High`、`Anime4K_Thin_HQ`、`Anime4K_Denoise_Bilateral_Mode`、`Pixellate`、`SharpBilinear`、`MMPX ×2`、`xBRZ ×2`、`CRT_Geom`、`ImageAdjustment`。
+- **通用两阶段 Launcher 识别 + 独立虚拟显示器**：自动按窗口尺寸比例与对话框属性区分游戏启动器与正式游戏窗口（支持 `F9` 手动切换直通/超分），支持 `Gamescope` 硬件加速无头模式与 `Xvfb + xauth` 隔离模式、Wine 前缀 / Proton 路径配置，以及 Steam 启动选项 `sumi-steam %command%`。
+- **实时 WebGL2 截图对比工作台**：在「截图预览」标签内按需拉取 Rust 后端着色器图，与原生渲染器 100% 同步运行全部 46 款多通道 MRT 滤镜，支持拖拽分屏与 1×/2×/3× 放大镜。
+- **游戏内实时帧率叠加层 HUD**：`F8` 开关、`Shift+F8` 切换四角位置，实时显示 FPS、帧时间波动曲线（Sparkline）、1% Low、采集后端与输入/输出分辨率。
+- **分类检索滤镜编排器（支持 F7 实时热更新）**：支持分类筛选与搜索、拖拽排序、单步开关（保留参数）、全参数双控微调与 768 MiB 纹理池显存预估，完全兼容 Magpie JSON 方案导入与导出。
 
 ## 快捷键（映窗渲染窗口内）
 
@@ -19,7 +24,8 @@
 | `F4 / F5` | 整体滤镜强度减 / 加 5% |
 | `F6` | 保存当前渲染画面至系统图片目录 |
 | `F7` | 唤起主窗口滤镜编排器，保存后实时热更新当前渲染管线 |
-| `F8` | 切换实时性能 HUD（DMA-BUF/CPU、输入输出分辨率、采集/渲染/提交 FPS） |
+| `F8 / Shift+F8` | 开关实时帧率监控 HUD / 切换显示角落 |
+| `F9` | 手动切换「启动器直通」与「强制超分」模式 |
 | `F11 / F12` | 切换全屏 / 返回主界面 |
 
 ## 命令行用法
@@ -43,15 +49,15 @@ pnpm install
 # 开发模式运行
 pnpm tauri dev
 
-# 运行 Rust 单元测试与 ABI 校验
+# 运行 Rust 单元测试与 ABI / 滤镜图校验
 cargo test --manifest-path src-tauri/Cargo.toml
 
-# 构建发布版本
-pnpm tauri build
+# 构建发布版本（请勿直接使用裸 cargo build --release，否则缺少前端打包资源）
+pnpm tauri build --no-bundle
 ```
 
 配置保存在 `~/.config/Sumi/config.json`（首次启动时若存在旧版 Qt 配置 `~/.config/Sumi/Sumi.conf` 会自动迁移方案）。示例方案见 [VN.json](VN.json) 与 [SteinsGate-4K.json](SteinsGate-4K.json)。
 
 ## 来源与许可
 
-本项目按 [GPL v3](LICENSE) 发布。参考 [Blinue/Magpie](https://github.com/Blinue/Magpie/tree/455885ec6a1e1130f135038eec53e1ee5ff5c762) 的 ScalingModesService、EffectDrawer 和 Effects，内嵌四套 [Anime4K](https://github.com/bloc97/Anime4K/tree/7684e9586f8dcc738af08a1cdceb024cc184f426) S 模型，保留 [bloc97 的 MIT 声明](Anime4K-LICENSE)。如需重新生成 `src-tauri/src/models.rs` 与 `src/lib/anime4kModels.ts`，可执行 `python3 convert.py /path/to/Magpie`。
+本项目按 [GPL v3](LICENSE) 发布。所有上游着色器与神经网络模型（Magpie、ArtCNN、CuNNy2、Anime4K、FSRCNNX、ACNet、k7_modernAnime、AMD FSR/CAS、Qualcomm SGSR、MMPX 等）的版权与许可证声明详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) 与 [Anime4K-LICENSE](Anime4K-LICENSE)。神经网络转换与双端 GLSL 校验脚本见 [scripts/build_shaders.py](scripts/build_shaders.py)。

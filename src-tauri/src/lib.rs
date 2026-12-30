@@ -3,6 +3,7 @@ pub mod chain;
 pub mod config;
 pub mod gpu;
 pub mod models;
+pub mod neural_graphs;
 pub mod osd;
 pub mod render;
 pub mod shaders;
@@ -273,6 +274,11 @@ fn list_monitors(app: AppHandle) -> Vec<MonitorInfo> {
 #[tauri::command]
 fn estimate_chain_cmd(steps: Vec<Step>, input: Size2D, target: Size2D) -> ChainEstimate {
     estimate_chain(&steps, input, target)
+}
+
+#[tauri::command]
+fn get_effect_graph(kind: usize) -> Vec<shaders::WireShaderPass> {
+    shaders::wire_graph_for_kind(kind)
 }
 
 #[tauri::command]
@@ -615,6 +621,7 @@ pub fn run_tauri_app(initial_steam_id: Option<String>) {
             list_windows,
             list_monitors,
             estimate_chain_cmd,
+            get_effect_graph,
             import_profiles_from_file,
             export_profile_to_file,
             read_image_preview,

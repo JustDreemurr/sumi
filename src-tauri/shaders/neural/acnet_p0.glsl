@@ -1,0 +1,37 @@
+void main() {
+  ivec2 _sz = textureSize(u_t0, 0);
+  ivec2 _p = ivec2(gl_FragCoord.xy);
+  float s_0_0 = dot(vec3(0.299, 0.587, 0.114), texelFetch(u_t0, clamp(_p + ivec2(-1, -1), ivec2(0), _sz - 1), 0).rgb);
+  float s_0_1 = dot(vec3(0.299, 0.587, 0.114), texelFetch(u_t0, clamp(_p + ivec2(-1, 0), ivec2(0), _sz - 1), 0).rgb);
+  float s_0_2 = dot(vec3(0.299, 0.587, 0.114), texelFetch(u_t0, clamp(_p + ivec2(-1, 1), ivec2(0), _sz - 1), 0).rgb);
+  float s_1_0 = dot(vec3(0.299, 0.587, 0.114), texelFetch(u_t0, clamp(_p + ivec2(0, -1), ivec2(0), _sz - 1), 0).rgb);
+  float s_1_1 = dot(vec3(0.299, 0.587, 0.114), texelFetch(u_t0, clamp(_p, ivec2(0), _sz - 1), 0).rgb);
+  float s_1_2 = dot(vec3(0.299, 0.587, 0.114), texelFetch(u_t0, clamp(_p + ivec2(0, 1), ivec2(0), _sz - 1), 0).rgb);
+  float s_2_0 = dot(vec3(0.299, 0.587, 0.114), texelFetch(u_t0, clamp(_p + ivec2(1, -1), ivec2(0), _sz - 1), 0).rgb);
+  float s_2_1 = dot(vec3(0.299, 0.587, 0.114), texelFetch(u_t0, clamp(_p + ivec2(1, 0), ivec2(0), _sz - 1), 0).rgb);
+  float s_2_2 = dot(vec3(0.299, 0.587, 0.114), texelFetch(u_t0, clamp(_p + ivec2(1, 1), ivec2(0), _sz - 1), 0).rgb);
+  vec4 target1 = vec4(-0.7577,-0.021,0.0292,-0.0189);
+  target1 += s_0_0 * vec4(0.0609,0.0089,-0.1937,0.0264);
+  target1 += s_1_0 * vec4(0.1027,0.154,0.7259,-0.9422);
+  target1 += s_2_0 * vec4(-0.0447,-0.8589,0.0119,0.1258);
+  target1 += s_0_1 * vec4(-0.1423,0.0448,-0.8266,-0.0543);
+  target1 += s_1_1 * vec4(0.7196,0.8659,0.4147,0.1282);
+  target1 += s_2_1 * vec4(0.1803,-0.242,0.0088,0.7102);
+  target1 += s_0_2 * vec4(0.0842,-0.0364,-0.0453,-0.0106);
+  target1 += s_1_2 * vec4(0.0696,0.0585,-0.0451,0.0386);
+  target1 += s_2_2 * vec4(0.0082,0.0125,-0.0182,-0.0141);
+  target1 = max(target1, vec4(0.0));
+  vec4 target2 = vec4(0.0223,0.034,0.015,-0.0044);
+  target2 += s_0_0 * vec4(0.2054,0.0558,-0.032,-0.004);
+  target2 += s_1_0 * vec4(-0.0393,-0.2887,0.0584,-0.9122);
+  target2 += s_2_0 * vec4(0.1494,-0.1666,-0.0193,0.0181);
+  target2 += s_0_1 * vec4(0.3106,0.3123,-0.0135,0.0365);
+  target2 += s_1_1 * vec4(0.5722,-0.3097,1.0649,0.8947);
+  target2 += s_2_1 * vec4(0.264,-0.2281,-0.1246,-0.042);
+  target2 += s_0_2 * vec4(0.1708,0.288,0.0283,-0.0199);
+  target2 += s_1_2 * vec4(-0.164,0.3001,-0.303,0.0217);
+  target2 += s_2_2 * vec4(-0.0212,0.0526,-0.6378,0.006);
+  target2 = max(target2, vec4(0.0));
+  u_o0 = target1;
+  u_o1 = target2;
+}

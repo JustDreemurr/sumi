@@ -1,9 +1,14 @@
 use crate::capture::CpuFrame;
-use crate::chain::{Size2D, Step, KIND_DENOISE};
+use crate::chain::{Size2D, Step, KIND_SOFT};
 use crate::gpu::SharedFrame;
+use crate::models::CNN;
 use crate::osd::{OsdBitmap, OsdRenderer, PerfHudData};
-use crate::shaders::{CNN, DISPLAY_SHADER, EFFECT_SHADER, HEADER, OSD_FRAGMENT, OSD_VERTEX, SHUFFLE, VERTEX};
+use crate::shaders::{
+    assemble_pass_glsl, effect_graph, PassSize, ShaderPass, SlotRef, DISPLAY_SHADER,
+    LEGACY_HEADER, OSD_FRAGMENT, OSD_VERTEX, SHUFFLE, VERTEX,
+};
 use glow::HasContext;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -52,11 +57,20 @@ impl HudCorner {
     }
 }
 
+struct TempSlot {
+    tex: glow::Texture,
+    size: Size2D,
+}
+
 pub struct Renderer {
     gl: glow::Context,
     programs: [Option<glow::Program>; 19],
+    pass_programs: HashMap<String, glow::Program>,
     osd_program: Option<glow::Program>,
     buffers: Vec<FboBuffer>,
+    mrt_fbo: glow::Framebuffer,
+    mrt_attachments: usize,
+    temp_slots: Vec<Option<TempSlot>>,
     result_tex: Option<glow::Texture>,
     target: Size2D,
     final_size: Size2D,
@@ -93,12 +107,19 @@ impl Renderer {
         let raw_tex = gl
             .create_texture()
             .map_err(|e| format!("无法创建纹理: {e}"))?;
+        let mrt_fbo = gl
+            .create_framebuffer()
+            .map_err(|e| format!("无法创建 MRT 帧缓冲: {e}"))?;
 
         Ok(Self {
             gl,
             programs: std::array::from_fn(|_| None),
+            pass_programs: HashMap::new(),
             osd_program: None,
             buffers: Vec::new(),
+            mrt_fbo,
+            mrt_attachments: 0,
+            temp_slots: (0..16).map(|_| None).collect(),
             result_tex: None,
             target: Size2D::new(0, 0),
             final_size: Size2D::new(0, 0),
@@ -323,10 +344,78 @@ impl Renderer {
         Some((fbo, tex, s))
     }
 
+    unsafe fn ensure_temp_slot(&mut self, slot: usize, s: Size2D) -> Option<glow::Texture> {
+        if slot >= self.temp_slots.len() {
+            self.temp_slots.resize_with(slot + 1, || None);
+        }
+        if let Some(ref existing) = self.temp_slots[slot] {
+            if existing.size == s {
+                return Some(existing.tex);
+            }
+            let old_bytes = (existing.size.width as i64) * (existing.size.height as i64) * 8;
+            self.bytes = (self.bytes - old_bytes).max(0);
+            self.gl.delete_texture(existing.tex);
+            self.temp_slots[slot] = None;
+        }
+
+        let add_bytes = (s.width as i64) * (s.height as i64) * 8;
+        if self.bytes + add_bytes > 768 * 1024 * 1024 || !self.fits(s) {
+            self.error = Some("滤镜链需要过大的中间纹理池，请降低中间分辨率或改用轻量模型".into());
+            return None;
+        }
+        let tex = match self.gl.create_texture() {
+            Ok(t) => t,
+            Err(_) => {
+                self.error = Some("无法分配神经网络特征纹理".into());
+                return None;
+            }
+        };
+        self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::LINEAR as i32,
+        );
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::LINEAR as i32,
+        );
+        self.gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA16F as i32,
+            s.width as i32,
+            s.height as i32,
+            0,
+            glow::RGBA,
+            glow::HALF_FLOAT,
+            glow::PixelUnpackData::Slice(None),
+        );
+        self.bytes += add_bytes;
+        self.temp_slots[slot] = Some(TempSlot { tex, size: s });
+        Some(tex)
+    }
+
     unsafe fn clear_buffers(&mut self) {
         for b in self.buffers.drain(..) {
             self.gl.delete_framebuffer(b.fbo);
             self.gl.delete_texture(b.tex);
+        }
+        for slot in &mut self.temp_slots {
+            if let Some(t) = slot.take() {
+                self.gl.delete_texture(t.tex);
+            }
         }
         self.bytes = 0;
     }
@@ -387,11 +476,10 @@ impl Renderer {
         if self.programs[i].is_none() {
             let body = match i {
                 18 => DISPLAY_SHADER,
-                17 => EFFECT_SHADER,
                 16 => SHUFFLE,
                 _ => CNN[i],
             };
-            let fs_src = format!("{HEADER}{body}");
+            let fs_src = format!("{LEGACY_HEADER}{body}");
             match self.compile_program(VERTEX, &fs_src) {
                 Ok(p) => self.programs[i] = Some(p),
                 Err(e) => {
@@ -410,6 +498,23 @@ impl Renderer {
             self.gl.uniform_1_i32(Some(&loc), 1);
         }
         Some(p)
+    }
+
+    unsafe fn pass_program(&mut self, pass: &ShaderPass) -> Option<glow::Program> {
+        if !self.pass_programs.contains_key(pass.id) {
+            let fs_src = assemble_pass_glsl(pass, false);
+            match self.compile_program(VERTEX, &fs_src) {
+                Ok(p) => {
+                    self.pass_programs.insert(pass.id.to_string(), p);
+                }
+                Err(e) => {
+                    eprintln!("Sumi pass shader error [{}]: {e}", pass.id);
+                    self.error = Some(e);
+                    return None;
+                }
+            }
+        }
+        self.pass_programs.get(pass.id).copied()
     }
 
     unsafe fn osd_program(&mut self) -> Option<glow::Program> {
@@ -455,7 +560,7 @@ impl Renderer {
             for step in &self.chain {
                 if step.enabled {
                     s = step.output(s, canvas);
-                    if step.scalable() || step.kind <= KIND_DENOISE {
+                    if step.scalable() || step.is_double() {
                         integer = step.scalable() && step.scaling_type == 4;
                     }
                     if s.width > 32768 || s.height > 32768 {
@@ -603,51 +708,145 @@ impl Renderer {
                     continue;
                 }
                 let base = result;
-                let out = s.output(self.final_size, self.target);
-                let passes = if s.kind < 2 {
-                    5
-                } else if s.kind < 4 {
-                    4
-                } else {
-                    1
-                };
-                for i in 0..passes {
-                    let hidden = i + 1 < passes;
-                    let sz = if hidden { self.final_size } else { out };
-                    let Some((fbo, tex, bsize)) = self.get_buffer(sz, hidden, result, base) else {
-                        return;
-                    };
-                    self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-                    self.gl
-                        .viewport(0, 0, bsize.width as i32, bsize.height as i32);
-                    self.gl.active_texture(glow::TEXTURE1);
-                    self.bind_image(base);
-                    self.gl.active_texture(glow::TEXTURE0);
-                    self.bind_image(result);
+                let step_in_size = self.final_size;
+                let out = s.output(step_in_size, self.target);
 
-                    let prog_idx = if s.kind >= 4 {
-                        17
-                    } else if i == 4 {
-                        16
-                    } else {
-                        s.kind * 4 + i
-                    };
-                    let Some(p) = self.program(prog_idx) else {
-                        return;
-                    };
-                    if let Some(loc) = self.gl.get_uniform_location(p, "strength") {
-                        self.gl.uniform_1_f32(Some(&loc), 1.0);
-                    }
-                    if let Some(loc) = self.gl.get_uniform_location(p, "mode") {
-                        self.gl.uniform_1_i32(Some(&loc), s.kind as i32);
-                    }
-                    for spec in s.specs() {
-                        if let Some(loc) = self.gl.get_uniform_location(p, spec.key) {
-                            self.gl.uniform_1_f32(Some(&loc), s.val(spec) as f32);
+                if s.kind <= KIND_SOFT {
+                    // Legacy Anime4K-S 4/5-pass single-output pipeline
+                    let passes = if s.is_double() { 5 } else { 4 };
+                    for i in 0..passes {
+                        let hidden = i + 1 < passes;
+                        let sz = if hidden { step_in_size } else { out };
+                        let Some((fbo, tex, bsize)) = self.get_buffer(sz, hidden, result, base) else {
+                            return;
+                        };
+                        self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                        self.gl
+                            .viewport(0, 0, bsize.width as i32, bsize.height as i32);
+                        self.gl.active_texture(glow::TEXTURE1);
+                        self.bind_image(base);
+                        self.gl.active_texture(glow::TEXTURE0);
+                        self.bind_image(result);
+
+                        let prog_idx = if i == 4 { 16 } else { s.kind * 4 + i };
+                        let Some(p) = self.program(prog_idx) else {
+                            return;
+                        };
+                        if let Some(loc) = self.gl.get_uniform_location(p, "strength") {
+                            self.gl.uniform_1_f32(Some(&loc), 1.0);
                         }
+                        self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                        result = tex;
                     }
-                    self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                    result = tex;
+                } else {
+                    // Unified multi-pass MRT shader graph (all neural & analytical Magpie effects)
+                    let graph = effect_graph(s.kind);
+                    let mut step_out_tex = base;
+                    for pass in graph {
+                        let pass_sz = match pass.size {
+                            PassSize::Input => step_in_size,
+                            PassSize::Output => out,
+                        };
+
+                        if pass.outputs.is_empty() {
+                            let Some((fbo, tex, bsize)) = self.get_buffer(pass_sz, false, result, base) else {
+                                return;
+                            };
+                            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                            self.gl
+                                .viewport(0, 0, bsize.width as i32, bsize.height as i32);
+                            step_out_tex = tex;
+                        } else {
+                            let mut out_texs = Vec::with_capacity(pass.outputs.len());
+                            for &slot_idx in pass.outputs {
+                                let Some(tex) = self.ensure_temp_slot(slot_idx as usize, pass_sz) else {
+                                    return;
+                                };
+                                out_texs.push(tex);
+                            }
+                            self.gl
+                                .bind_framebuffer(glow::FRAMEBUFFER, Some(self.mrt_fbo));
+                            let mut draw_bufs = Vec::with_capacity(out_texs.len());
+                            for (ai, tex) in out_texs.iter().enumerate() {
+                                let att = glow::COLOR_ATTACHMENT0 + ai as u32;
+                                self.gl.framebuffer_texture_2d(
+                                    glow::FRAMEBUFFER,
+                                    att,
+                                    glow::TEXTURE_2D,
+                                    Some(*tex),
+                                    0,
+                                );
+                                draw_bufs.push(att);
+                            }
+                            for ai in out_texs.len()..self.mrt_attachments {
+                                let att = glow::COLOR_ATTACHMENT0 + ai as u32;
+                                self.gl.framebuffer_texture_2d(
+                                    glow::FRAMEBUFFER,
+                                    att,
+                                    glow::TEXTURE_2D,
+                                    None,
+                                    0,
+                                );
+                            }
+                            self.mrt_attachments = out_texs.len();
+                            self.gl.draw_buffers(&draw_bufs);
+                            if self.gl.check_framebuffer_status(glow::FRAMEBUFFER)
+                                != glow::FRAMEBUFFER_COMPLETE
+                            {
+                                self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                                self.error = Some("MRT 帧缓冲不完整，请检查 GPU 驱动支持".into());
+                                return;
+                            }
+                            self.gl
+                                .viewport(0, 0, pass_sz.width as i32, pass_sz.height as i32);
+                        }
+
+                        let Some(p) = self.pass_program(pass) else {
+                            return;
+                        };
+                        self.gl.use_program(Some(p));
+
+                        for (ti, &slot_ref) in pass.inputs.iter().enumerate() {
+                            let tex = match slot_ref {
+                                SlotRef::Input => base,
+                                SlotRef::Temp(idx) => {
+                                    match self.temp_slots.get(idx as usize).and_then(|o| o.as_ref()) {
+                                        Some(t) => t.tex,
+                                        None => base,
+                                    }
+                                }
+                            };
+                            self.gl.active_texture(glow::TEXTURE0 + ti as u32);
+                            self.bind_image(tex);
+                            let uname = format!("u_t{ti}");
+                            if let Some(loc) = self.gl.get_uniform_location(p, &uname) {
+                                self.gl.uniform_1_i32(Some(&loc), ti as i32);
+                            }
+                        }
+
+                        if let Some(loc) = self.gl.get_uniform_location(p, "u_srcSize") {
+                            self.gl.uniform_2_f32(
+                                Some(&loc),
+                                step_in_size.width as f32,
+                                step_in_size.height as f32,
+                            );
+                        }
+                        if let Some(loc) = self.gl.get_uniform_location(p, "u_dstSize") {
+                            self.gl.uniform_2_f32(
+                                Some(&loc),
+                                pass_sz.width as f32,
+                                pass_sz.height as f32,
+                            );
+                        }
+                        for spec in s.specs() {
+                            if let Some(loc) = self.gl.get_uniform_location(p, spec.key) {
+                                self.gl.uniform_1_f32(Some(&loc), s.val(spec) as f32);
+                            }
+                        }
+
+                        self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                    }
+                    result = step_out_tex;
                 }
                 self.final_size = out;
             }
@@ -815,10 +1014,14 @@ impl Renderer {
                 self.gl.delete_program(prog);
             }
         }
+        for (_, prog) in self.pass_programs.drain() {
+            self.gl.delete_program(prog);
+        }
         if let Some(p) = self.osd_program.take() {
             self.gl.delete_program(p);
         }
         self.clear_buffers();
+        self.gl.delete_framebuffer(self.mrt_fbo);
         if let Some(t) = self.imported_tex.take() {
             self.gl.delete_texture(t);
         }

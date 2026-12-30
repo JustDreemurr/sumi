@@ -21,6 +21,7 @@ pub struct AppConfig {
     pub show_fps_overlay: bool,
     pub fps_overlay_position: String,
     pub display_migration: bool,
+    pub presets_v2_migrated: bool,
 }
 
 impl Default for AppConfig {
@@ -41,6 +42,7 @@ impl Default for AppConfig {
             show_fps_overlay: true,
             fps_overlay_position: "top-right".into(),
             display_migration: true,
+            presets_v2_migrated: true,
         }
     }
 }
@@ -116,6 +118,24 @@ pub fn load_config() -> AppConfig {
             }
         }
         cfg.display_migration = true;
+    }
+
+    // Non-destructively append new v2 Magpie + emerging VN neural presets for existing users
+    if !cfg.presets_v2_migrated {
+        let mut appended = false;
+        for preset in default_profiles() {
+            let exists = cfg.profiles.iter().any(|p| {
+                p.name == preset.name || p.to_magpie_json() == preset.to_magpie_json()
+            });
+            if !exists {
+                cfg.profiles.push(preset);
+                appended = true;
+            }
+        }
+        cfg.presets_v2_migrated = true;
+        if appended {
+            let _ = save_config(&cfg);
+        }
     }
 
     cfg

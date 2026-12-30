@@ -1,8 +1,12 @@
 use std::path::PathBuf;
 use sumi_lib::chain::{
-    default_profiles, estimate_chain, parse_magpie_profiles, serialize_magpie, Size2D, Step,
-    KIND_BICUBIC, KIND_CAS, KIND_LANCZOS, KIND_SOFT, KIND_UPSCALE,
+    default_profiles, estimate_chain, parse_magpie_profiles, serialize_magpie, Profile, Size2D,
+    Step, EFFECT_COUNT, EFFECT_IDS, KIND_ACNET, KIND_ARTCNN, KIND_BICUBIC, KIND_CAS,
+    KIND_CUNNY_4X16, KIND_DEBAND, KIND_FSRCNNX_LINEART, KIND_FSR_EASU, KIND_FSR_RCAS, KIND_JINC,
+    KIND_K7_MODERN_ANIME, KIND_LANCZOS, KIND_MMPX, KIND_SGSR, KIND_SOFT, KIND_SSIM_DOWNSCALER,
+    KIND_UPSCALE, KIND_XBRZ_2X,
 };
+use sumi_lib::shaders::wire_graph_for_kind;
 
 #[test]
 fn parses_bundled_vn_and_steinsgate_json() {
@@ -49,7 +53,80 @@ fn estimate_chain_pipeline_and_size_guard() {
 
     // Ensure defaults always serialize cleanly
     let defs = default_profiles();
-    assert_eq!(defs.len(), 6);
+    assert!(defs.len() >= 10);
+}
+
+#[test]
+fn all_46_effects_magpie_roundtrip_and_graphs_valid() {
+    assert_eq!(EFFECT_IDS.len(), EFFECT_COUNT);
+    let mut all_steps = Vec::with_capacity(EFFECT_COUNT);
+    for kind in 0..EFFECT_COUNT {
+        let graph = wire_graph_for_kind(kind);
+        assert!(
+            !graph.is_empty(),
+            "effect kind {kind} ({}) returned empty shader graph",
+            EFFECT_IDS[kind]
+        );
+        // Final pass must write to output (empty outputs list)
+        assert!(
+            graph.last().unwrap().outputs.is_empty(),
+            "effect kind {kind} ({}) final pass must write OUTPUT",
+            EFFECT_IDS[kind]
+        );
+        all_steps.push(Step::new(kind));
+    }
+
+    let profile = Profile {
+        name: "All 46 Effects Test".into(),
+        steps: all_steps,
+    };
+    let json = serialize_magpie(&[profile.clone()]);
+    let (parsed, errors) = parse_magpie_profiles(&json);
+    assert!(errors.is_empty(), "roundtrip errors: {:?}", errors);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].steps.len(), EFFECT_COUNT);
+    assert_eq!(serialize_magpie(&parsed), json);
+
+    // Check specific Magpie & emerging VN pipeline dimensions
+    let vn_chain = vec![
+        Step::new(KIND_DEBAND),
+        Step::new(KIND_ARTCNN),
+        Step::new(KIND_SSIM_DOWNSCALER),
+        Step::new(KIND_FSR_RCAS),
+    ];
+    let est = estimate_chain(&vn_chain, Size2D::new(1280, 720), Size2D::new(1920, 1080));
+    assert!(!est.overflow);
+    assert_eq!(
+        est.sizes,
+        vec![
+            Size2D::new(1280, 720),
+            Size2D::new(1280, 720),
+            Size2D::new(2560, 1440),
+            Size2D::new(1920, 1080),
+            Size2D::new(1920, 1080),
+        ]
+    );
+
+    // Spot check remaining key kinds exist & output expected dimensions
+    for k in [
+        KIND_CUNNY_4X16,
+        KIND_K7_MODERN_ANIME,
+        KIND_FSRCNNX_LINEART,
+        KIND_ACNET,
+        KIND_MMPX,
+        KIND_XBRZ_2X,
+    ] {
+        assert_eq!(
+            Step::new(k).output(Size2D::new(1280, 720), Size2D::new(2560, 1440)),
+            Size2D::new(2560, 1440)
+        );
+    }
+    for k in [KIND_FSR_EASU, KIND_SGSR, KIND_JINC] {
+        assert_eq!(
+            Step::new(k).output(Size2D::new(1280, 720), Size2D::new(2560, 1440)),
+            Size2D::new(2560, 1440)
+        );
+    }
 }
 
 #[test]

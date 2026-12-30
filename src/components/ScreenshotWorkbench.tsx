@@ -33,7 +33,9 @@ export function ScreenshotWorkbench({
   const [panning, setPanning] = useState(false);
   const panOrigin = useRef({ x: 0, y: 0, px: 0, py: 0 });
   const [loaded, setLoaded] = useState(false);
+  const [rendering, setRendering] = useState(false);
   const [glError, setGlError] = useState<string | null>(null);
+  const runSeqRef = useRef(0);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -56,8 +58,6 @@ export function ScreenshotWorkbench({
       canvas.width = Math.max(2, Math.round(rect.width * dpr));
       canvas.height = Math.max(2, Math.round(rect.height * dpr));
       engine.uploadImage(img);
-      engine.runChain(steps, targetSize);
-      engine.present(strength, split, zoom, pan.x, pan.y);
       setLoaded(true);
     };
     img.src = preview.data_url;
@@ -87,9 +87,19 @@ export function ScreenshotWorkbench({
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || !loaded) return;
-    engine.runChain(steps, targetSize);
-    engine.present(strength, split, zoom, pan.x, pan.y);
-  }, [steps, targetSize, loaded, strength, split, zoom, pan]);
+    const seq = ++runSeqRef.current;
+    setRendering(true);
+    void engine
+      .runChain(steps, targetSize)
+      .then(() => {
+        if (runSeqRef.current !== seq) return;
+        engine.present(strength, split, zoom, pan.x, pan.y);
+      })
+      .finally(() => {
+        if (runSeqRef.current === seq) setRendering(false);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [steps, targetSize, loaded]);
 
   useEffect(() => {
     const engine = engineRef.current;
@@ -209,7 +219,7 @@ export function ScreenshotWorkbench({
           variant="default"
           className="pointer-events-none absolute top-2.5 right-2.5 bg-zinc-100/95 text-zinc-950 backdrop-blur-sm"
         >
-          滤镜 · {strength}%
+          {rendering ? "编译管线中..." : `滤镜 · ${strength}%`}
         </Badge>
 
         <div

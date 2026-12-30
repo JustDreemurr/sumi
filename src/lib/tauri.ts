@@ -13,6 +13,7 @@ import type {
   SystemCapabilities,
   ViewerStatsEvent,
   WindowInfo,
+  WireShaderPass,
 } from "../types/sumi";
 import { createStep } from "../types/sumi";
 
@@ -108,6 +109,27 @@ export async function listMonitors(): Promise<MonitorInfo[]> {
 
 export async function readImagePreview(path: string): Promise<ImagePreviewData> {
   return invoke<ImagePreviewData>("read_image_preview", { path });
+}
+
+const effectGraphCache = new Map<number, WireShaderPass[]>();
+
+export async function getEffectGraph(kind: number): Promise<WireShaderPass[]> {
+  const cached = effectGraphCache.get(kind);
+  if (cached) return cached;
+  if (!isTauriEnv()) {
+    return [
+      {
+        id: "browser_passthrough",
+        inputs: [{ kind: "input" }],
+        outputs: [],
+        size: "output",
+        glsl: "void main() { u_o0 = vec4(texture(u_t0, uv).rgb, 1.0); }\n",
+      },
+    ];
+  }
+  const graph = await invoke<WireShaderPass[]>("get_effect_graph", { kind });
+  effectGraphCache.set(kind, graph);
+  return graph;
 }
 
 export async function importProfilesFromFile(path: string): Promise<ImportResult> {
