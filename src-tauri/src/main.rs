@@ -35,11 +35,21 @@ fn main() {
         }
         let cfg = load_config();
         let fps = *FPS_OPTIONS.get(cfg.fps_index).unwrap_or(&120);
+        let resolution = if args[1].eq_ignore_ascii_case("auto") {
+            cfg.virtual_size.clone()
+        } else {
+            args[1].clone()
+        };
+        let use_gamescope = match std::env::var("SUMI_GAMESCOPE").ok().as_deref() {
+            Some("0") | Some("false") => false,
+            Some("1") | Some("true") => true,
+            _ => cfg.virtual_gpu,
+        };
         let spec = ViewerLaunchSpec {
             source: ViewerSource::Virtual {
                 args: args[3..].to_vec(),
-                resolution: args[1].clone(),
-                use_gamescope: true,
+                resolution,
+                use_gamescope,
                 wrapped: true,
             },
             profiles: cfg.profiles,
@@ -47,6 +57,8 @@ fn main() {
             strength: cfg.amount,
             fps,
             fullscreen: cfg.full,
+            auto_skip_launcher: cfg.auto_skip_launcher,
+            launcher_size_ratio: cfg.launcher_size_ratio,
             ipc: false,
         };
         if let Err(e) = run_viewer(spec) {
@@ -70,6 +82,8 @@ fn main() {
             strength: cfg.amount,
             fps,
             fullscreen: cfg.full,
+            auto_skip_launcher: false,
+            launcher_size_ratio: cfg.launcher_size_ratio,
             ipc: false,
         };
         if let Err(e) = run_viewer(spec) {
@@ -98,6 +112,8 @@ fn main() {
             strength: cfg.amount,
             fps,
             fullscreen: cfg.full,
+            auto_skip_launcher: cfg.auto_skip_launcher,
+            launcher_size_ratio: cfg.launcher_size_ratio,
             ipc: false,
         };
         if let Err(e) = run_viewer(spec) {

@@ -557,6 +557,14 @@ export default function App() {
                   onVirtualSizeChange={(v) => void persistConfig({ ...config, virtual_size: v })}
                   virtualGpu={config.virtual_gpu}
                   onVirtualGpuChange={(v) => void persistConfig({ ...config, virtual_gpu: v })}
+                  autoSkipLauncher={config.auto_skip_launcher}
+                  onAutoSkipLauncherChange={(v) =>
+                    void persistConfig({ ...config, auto_skip_launcher: v })
+                  }
+                  launcherSizeRatio={config.launcher_size_ratio}
+                  onLauncherSizeRatioChange={(v) =>
+                    void persistConfig({ ...config, launcher_size_ratio: v })
+                  }
                   imagePreview={imagePreview}
                   onBrowseImage={() => void handleBrowseImage()}
                   activeSteps={currentProfile.steps}
@@ -564,10 +572,9 @@ export default function App() {
                   targetSize={targetSize}
                   steamId={config.steam_id}
                   onSteamIdChange={(v) => void persistConfig({ ...config, steam_id: v })}
-                  onCopySteamOption={() => {
-                    const opt = caps?.steam_launch_option ?? "sumi-steam %command%";
+                  onCopySteamOption={(opt) => {
                     void copyToClipboard(opt);
-                    toast.success("已复制 Steam 启动项", { description: opt });
+                    toast.success("已复制 Steam 启动参数", { description: opt });
                   }}
                 />
 
@@ -606,6 +613,7 @@ export default function App() {
                     <Hotkey k="F6" label="截图" />
                     <Hotkey k="F7" label="实时编排" />
                     <Hotkey k="F8" label="帧率" />
+                    <Hotkey k="F9" label="直通/缩放" />
                     <Hotkey k="F11" label="全屏" />
                     <Hotkey k="F12" label="返回" />
                   </div>

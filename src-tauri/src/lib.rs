@@ -45,6 +45,7 @@ pub struct SystemCapabilities {
     pub has_xvfb: bool,
     pub has_wine: bool,
     pub has_steam: bool,
+    pub sumi_steam_path: String,
     pub steam_launch_option: String,
     pub config_path: String,
     pub initial_steam_id: Option<String>,
@@ -93,48 +94,47 @@ pub enum LaunchRequest {
     },
 }
 
-fn compute_steam_launch_option() -> String {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    if let Some(dir) = exe_dir {
-        let wrapper = dir.join("sumi-steam");
-        if wrapper.to_string_lossy() == "/usr/bin/sumi-steam" {
-            return "sumi-steam %command%".into();
-        }
-        if wrapper.exists() {
-            return format!("\"{}\" %command%", wrapper.display());
+fn resolve_sumi_steam_path() -> String {
+    if Path::new("/usr/bin/sumi-steam").exists() {
+        return "/usr/bin/sumi-steam".into();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let direct = dir.join("sumi-steam");
+            if direct.exists() {
+                return std::fs::canonicalize(&direct)
+                    .unwrap_or(direct)
+                    .display()
+                    .to_string();
+            }
+            // When running from src-tauri/target/{release,debug}/sumi inside the repo
+            let repo_root = dir.join("../../../sumi-steam");
+            if repo_root.exists() {
+                return std::fs::canonicalize(&repo_root)
+                    .unwrap_or(repo_root)
+                    .display()
+                    .to_string();
+            }
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        let wrapper = cwd.join("sumi-steam");
-        if wrapper.exists() {
-            return format!("\"{}\" %command%", wrapper.display());
+        let local = cwd.join("sumi-steam");
+        if local.exists() {
+            return std::fs::canonicalize(&local)
+                .unwrap_or(local)
+                .display()
+                .to_string();
         }
     }
-    "sumi-steam %command%".into()
+    "sumi-steam".into()
 }
 
-fn is_steins_gate_exe(args: &[String]) -> bool {
-    if args.len() != 1 {
-        return false;
+fn compute_steam_launch_option(sumi_steam_path: &str) -> String {
+    if sumi_steam_path == "/usr/bin/sumi-steam" || sumi_steam_path == "sumi-steam" {
+        "sumi-steam %command%".into()
+    } else {
+        format!("\"{sumi_steam_path}\" %command%")
     }
-    let exe = Path::new(&args[0]);
-    if !exe.is_file() {
-        return false;
-    }
-    let fname = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if !fname.eq_ignore_ascii_case("Launcher.exe") && !fname.eq_ignore_ascii_case("Game.exe") {
-        return false;
-    }
-    let Some(dir) = exe.parent() else {
-        return false;
-    };
-    let dname = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if !dname.eq_ignore_ascii_case("STEINSGATE") {
-        return false;
-    }
-    dir.join("../../appmanifest_412830.acf").exists()
 }
 
 fn start_steam_appid(app_id: &str) -> Result<String, String> {
@@ -185,6 +185,8 @@ fn get_system_capabilities(state: State<AppState>) -> SystemCapabilities {
         .unwrap_or_default()
         .is_empty();
     let initial = state.initial_steam_id.lock().unwrap().take();
+    let sumi_steam_path = resolve_sumi_steam_path();
+    let steam_launch_option = compute_steam_launch_option(&sumi_steam_path);
     SystemCapabilities {
         has_x11,
         has_wayland,
@@ -192,7 +194,8 @@ fn get_system_capabilities(state: State<AppState>) -> SystemCapabilities {
         has_xvfb: which_exists("Xvfb"),
         has_wine: which_exists("wine"),
         has_steam: which_exists("steam"),
-        steam_launch_option: compute_steam_launch_option(),
+        sumi_steam_path,
+        steam_launch_option,
         config_path: config::config_path().display().to_string(),
         initial_steam_id: initial,
     }
@@ -318,28 +321,13 @@ fn launch_viewer(
     state: State<AppState>,
     request: LaunchRequest,
 ) -> Result<String, String> {
-    // Handle Steam shortcut or Steins;Gate auto-redirect
-    match &request {
-        LaunchRequest::Steam { app_id } => {
-            {
-                let mut cfg = state.config.lock().unwrap();
-                cfg.steam_id = app_id.trim().to_string();
-                let _ = save_config(&cfg);
-            }
-            return start_steam_appid(app_id);
+    if let LaunchRequest::Steam { app_id } = &request {
+        {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.steam_id = app_id.trim().to_string();
+            let _ = save_config(&cfg);
         }
-        LaunchRequest::Virtual { command, .. } => {
-            let args = split_command(command);
-            if is_steins_gate_exe(&args) {
-                {
-                    let mut cfg = state.config.lock().unwrap();
-                    cfg.steam_id = "412830".into();
-                    let _ = save_config(&cfg);
-                }
-                return start_steam_appid("412830");
-            }
-        }
-        _ => {}
+        return start_steam_appid(app_id);
     }
 
     // Stop any previously active viewer
@@ -395,6 +383,8 @@ fn launch_viewer(
         strength: cfg.amount,
         fps,
         fullscreen: cfg.full,
+        auto_skip_launcher: cfg.auto_skip_launcher,
+        launcher_size_ratio: cfg.launcher_size_ratio,
         ipc: true,
     };
 

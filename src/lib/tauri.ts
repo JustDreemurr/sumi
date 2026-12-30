@@ -47,6 +47,8 @@ const fallbackConfig: AppConfig = {
   virtual_size: "1920x1080",
   virtual_gpu: true,
   steam_id: "412830",
+  auto_skip_launcher: true,
+  launcher_size_ratio: 80,
   display_migration: true,
 };
 
@@ -69,6 +71,7 @@ export async function getSystemCapabilities(): Promise<SystemCapabilities> {
       has_xvfb: true,
       has_wine: true,
       has_steam: true,
+      sumi_steam_path: "/usr/bin/sumi-steam",
       steam_launch_option: "sumi-steam %command%",
       config_path: "~/.config/Sumi/config.json",
       initial_steam_id: null,

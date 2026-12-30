@@ -56,6 +56,7 @@ pub struct Renderer {
     pub gpu_failed: bool,
     pub rendered: u64,
     pub chain: Vec<Step>,
+    pub bypass_chain: bool,
     pub strength: i32,
     pub split: f32,
 
@@ -96,6 +97,7 @@ impl Renderer {
             gpu_failed: false,
             rendered: 0,
             chain: Vec::new(),
+            bypass_chain: false,
             strength: 100,
             split: 0.0,
             osd: OsdRenderer::new(),
@@ -417,19 +419,21 @@ impl Renderer {
         }
         let mut s = source_size;
         let mut integer = false;
-        for step in &self.chain {
-            if step.enabled {
-                s = step.output(s, canvas);
-                if step.scalable() || step.kind <= KIND_DENOISE {
-                    integer = step.scalable() && step.scaling_type == 4;
-                }
-                if s.width > 32768 || s.height > 32768 {
-                    return RectI {
-                        x: 0,
-                        y: 0,
-                        width: canvas.width as i32,
-                        height: canvas.height as i32,
-                    };
+        if !self.bypass_chain {
+            for step in &self.chain {
+                if step.enabled {
+                    s = step.output(s, canvas);
+                    if step.scalable() || step.kind <= KIND_DENOISE {
+                        integer = step.scalable() && step.scaling_type == 4;
+                    }
+                    if s.width > 32768 || s.height > 32768 {
+                        return RectI {
+                            x: 0,
+                            y: 0,
+                            width: canvas.width as i32,
+                            height: canvas.height as i32,
+                        };
+                    }
                 }
             }
         }
@@ -556,7 +560,11 @@ impl Renderer {
                 self.rebuild = false;
             }
 
-            let chain_snapshot = self.chain.clone();
+            let chain_snapshot = if self.bypass_chain {
+                Vec::new()
+            } else {
+                self.chain.clone()
+            };
             for s in &chain_snapshot {
                 if !s.enabled {
                     continue;
@@ -635,11 +643,17 @@ impl Renderer {
         let Some(p) = self.program(18) else {
             return;
         };
+        let eff_strength = if self.bypass_chain {
+            1.0
+        } else {
+            self.strength as f32 / 100.0
+        };
+        let eff_split = if self.bypass_chain { 0.0 } else { self.split };
         if let Some(loc) = self.gl.get_uniform_location(p, "strength") {
-            self.gl.uniform_1_f32(Some(&loc), self.strength as f32 / 100.0);
+            self.gl.uniform_1_f32(Some(&loc), eff_strength);
         }
         if let Some(loc) = self.gl.get_uniform_location(p, "split") {
-            self.gl.uniform_1_f32(Some(&loc), self.split);
+            self.gl.uniform_1_f32(Some(&loc), eff_split);
         }
         self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
         self.gl.use_program(None);

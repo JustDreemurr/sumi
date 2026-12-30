@@ -1,4 +1,4 @@
-use crate::capture::{CpuFrame, GrabResult, Source};
+use crate::capture::{CpuFrame, GrabResult, Source, WindowRole};
 use crate::chain::{Profile, Size2D};
 use crate::config::{load_config, save_config};
 use crate::gpu::SharedFrame;
@@ -47,7 +47,36 @@ pub struct ViewerLaunchSpec {
     pub strength: i32,
     pub fps: u32,
     pub fullscreen: bool,
+    #[serde(default = "default_true")]
+    pub auto_skip_launcher: bool,
+    #[serde(default = "default_ratio")]
+    pub launcher_size_ratio: u32,
     pub ipc: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_ratio() -> u32 {
+    80
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageOverride {
+    Auto,
+    ForceGame,
+    ForceLauncher,
+}
+
+fn parse_resolution_size(res: &str) -> Size2D {
+    let mut parts = res.trim().split('x');
+    if let (Some(w), Some(h)) = (parts.next(), parts.next()) {
+        if let (Ok(wn), Ok(hn)) = (w.parse::<u32>(), h.parse::<u32>()) {
+            return Size2D::new(wn, hn);
+        }
+    }
+    Size2D::new(0, 0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +152,12 @@ struct ViewerApp {
     paused_for_editor: bool,
     show_hud: bool,
 
+    virtual_target: Size2D,
+    stage_override: StageOverride,
+    in_launcher_mode: bool,
+    last_client_role: Option<WindowRole>,
+    last_client_window: Window,
+
     last_mapped: (i32, i32),
     wheel_accum: f32,
 
@@ -190,6 +225,12 @@ impl ViewerApp {
             }
         }
 
+        let virtual_target = match &spec.source {
+            ViewerSource::Virtual { resolution, .. } => parse_resolution_size(resolution),
+            _ => Size2D::new(0, 0),
+        };
+        let start_in_launcher = spec.auto_skip_launcher && !virtual_target.is_empty();
+
         let now = Instant::now();
         let period = Duration::from_nanos(1_000_000_000 / spec.fps.max(1) as u64);
         let selected = spec.selected.min(spec.profiles.len().saturating_sub(1));
@@ -207,6 +248,11 @@ impl ViewerApp {
             compare: false,
             paused_for_editor: false,
             show_hud: false,
+            virtual_target,
+            stage_override: StageOverride::Auto,
+            in_launcher_mode: start_in_launcher,
+            last_client_role: None,
+            last_client_window: 0,
             last_mapped: (0, 0),
             wheel_accum: 0.0,
             period,
@@ -476,19 +522,45 @@ impl ViewerApp {
         let mut need_redraw = false;
         let mut waiting_toast = false;
         let mut exited_empty = false;
+        let mut stage_transition: Option<(WindowRole, u32, u32)> = None;
 
         if let Some(ref mut s) = self.src {
             let mut force = now >= self.next_housekeeping;
             if force {
                 self.next_housekeeping = now + Duration::from_secs(1);
             }
-            if s.headless && now >= self.next_scan {
+            if s.nested && now >= self.next_scan {
                 self.next_scan = now + Duration::from_millis(150);
-                if s.select_client() {
+                if s.headless
+                    && s.select_client_with_target(
+                        self.virtual_target,
+                        self.spec.launcher_size_ratio,
+                    )
+                {
                     force = true;
                     self.frame.clear();
                     self.shared = None;
                     need_redraw = true;
+                }
+                if self.spec.auto_skip_launcher && !self.virtual_target.is_empty() {
+                    if let Some(meta) = s.inspect_active_client(
+                        self.virtual_target,
+                        self.spec.launcher_size_ratio,
+                    ) {
+                        let effective_role = match self.stage_override {
+                            StageOverride::ForceGame => WindowRole::Game,
+                            StageOverride::ForceLauncher => WindowRole::Launcher,
+                            StageOverride::Auto => meta.role,
+                        };
+                        if self.last_client_role != Some(effective_role)
+                            || (effective_role == WindowRole::Launcher
+                                && self.last_client_window != meta.window)
+                        {
+                            self.last_client_role = Some(effective_role);
+                            self.last_client_window = meta.window;
+                            stage_transition = Some((effective_role, meta.width, meta.height));
+                        }
+                    }
                 }
             }
             if s.nested && force {
@@ -531,6 +603,10 @@ impl ViewerApp {
             }
         }
 
+        if let Some((role, cw, ch)) = stage_transition {
+            self.apply_stage_role(role, cw, ch);
+            need_redraw = true;
+        }
         if exited_empty {
             if !self.had_image {
                 let code = self.src.as_ref().and_then(|s| s.last_exit_code).unwrap_or(0);
@@ -560,11 +636,52 @@ impl ViewerApp {
         }
     }
 
+    fn apply_stage_role(&mut self, role: WindowRole, cw: u32, ch: u32) {
+        let is_launcher = role == WindowRole::Launcher;
+        self.in_launcher_mode = is_launcher;
+        if let Some(ref mut gl) = self.gl_state {
+            gl.renderer.bypass_chain = is_launcher;
+            gl.renderer.reset_chain();
+            if is_launcher {
+                gl.window.set_fullscreen(None);
+                let target_w = (cw as f64).clamp(720.0, 1120.0);
+                let target_h = (ch as f64).clamp(460.0, 720.0);
+                let _ = gl.window.request_inner_size(LogicalSize::new(target_w, target_h));
+                gl.window.set_title("Sumi · 启动器直通");
+            } else {
+                gl.window.set_title(
+                    if self.src.as_ref().map(|s| s.headless).unwrap_or(false) {
+                        "Sumi · 虚拟显示器"
+                    } else {
+                        "Sumi · 映窗"
+                    },
+                );
+                if self.spec.fullscreen {
+                    gl.window
+                        .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                }
+            }
+            gl.window.request_redraw();
+        }
+        if is_launcher {
+            self.show_toast(format!(
+                "启动器直通（{cw}×{ch}）  ·  进入游戏后自动全屏缩放  ·  F9 强制切换"
+            ));
+        } else {
+            let pname = self
+                .profiles
+                .get(self.selected)
+                .map(|p| p.name.as_str())
+                .unwrap_or("默认方案");
+            self.show_toast(format!("已识别游戏本体（{cw}×{ch}）  ·  已启用「{pname}」"));
+        }
+    }
+
     fn handle_hotkey(&mut self, code: KeyCode, event_loop: &ActiveEventLoop) -> bool {
         match code {
             KeyCode::F1 => {
                 self.show_toast(
-                    "F2 左右对比（移动分界线）    F3 切换方案\nF4 / F5 调强度    F6 截图    F7 编辑    F8 帧率    F11 全屏    F12 返回",
+                    "F2 左右对比    F3 切换方案    F4 / F5 调强度    F6 截图\nF7 编辑    F8 帧率    F9 切换直通/缩放    F11 全屏    F12 返回",
                 );
                 true
             }
@@ -648,6 +765,19 @@ impl ViewerApp {
                 } else if let Some(ref gl) = self.gl_state {
                     gl.window.request_redraw();
                 }
+                true
+            }
+            KeyCode::F9 => {
+                let next_role = if self.in_launcher_mode {
+                    self.stage_override = StageOverride::ForceGame;
+                    WindowRole::Game
+                } else {
+                    self.stage_override = StageOverride::ForceLauncher;
+                    WindowRole::Launcher
+                };
+                self.last_client_role = Some(next_role);
+                let sz = self.source_size();
+                self.apply_stage_role(next_role, sz.width.max(1), sz.height.max(1));
                 true
             }
             KeyCode::F11 => {
@@ -786,9 +916,16 @@ impl ApplicationHandler for ViewerApp {
             "Sumi · 映窗"
         };
         let mut attrs = WindowAttributes::default()
-            .with_title(title)
-            .with_inner_size(LogicalSize::new(1100.0, 680.0));
-        if self.spec.fullscreen {
+            .with_title(if self.in_launcher_mode {
+                "Sumi · 启动器直通"
+            } else {
+                title
+            })
+            .with_inner_size(LogicalSize::new(
+                if self.in_launcher_mode { 960.0 } else { 1100.0 },
+                if self.in_launcher_mode { 620.0 } else { 680.0 },
+            ));
+        if self.spec.fullscreen && !self.in_launcher_mode {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
 
@@ -878,6 +1015,7 @@ impl ApplicationHandler for ViewerApp {
             renderer.chain = p.steps.clone();
         }
         renderer.strength = self.strength;
+        renderer.bypass_chain = self.in_launcher_mode;
         renderer.reset_chain();
 
         if size.width > 0 && size.height > 0 {
@@ -897,10 +1035,12 @@ impl ApplicationHandler for ViewerApp {
 
         emit_ipc(self.spec.ipc, &ViewerEvent::Started);
 
-        let welcome = if let Some(p) = self.profiles.get(self.selected) {
-            format!("{}    F1 帮助    F8 帧率    F11 全屏    F12 返回", p.name)
+        let welcome = if self.in_launcher_mode {
+            "等待启动器或游戏窗口  ·  启动器自动原样直通  ·  F9 手动切换缩放".into()
+        } else if let Some(p) = self.profiles.get(self.selected) {
+            format!("{}    F1 帮助    F8 帧率    F9 直通    F11 全屏    F12 返回", p.name)
         } else {
-            "F1 帮助    F8 帧率    F11 全屏    F12 返回".into()
+            "F1 帮助    F8 帧率    F9 直通    F11 全屏    F12 返回".into()
         };
         self.show_toast(welcome);
         if let Some(pending) = self.pending_toast.take() {
@@ -1009,6 +1149,7 @@ impl ApplicationHandler for ViewerApp {
                             | KeyCode::F6
                             | KeyCode::F7
                             | KeyCode::F8
+                            | KeyCode::F9
                             | KeyCode::F11
                             | KeyCode::F12
                     );

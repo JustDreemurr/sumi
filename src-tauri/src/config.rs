@@ -14,6 +14,8 @@ pub struct AppConfig {
     pub virtual_size: String,
     pub virtual_gpu: bool,
     pub steam_id: String,
+    pub auto_skip_launcher: bool,
+    pub launcher_size_ratio: u32,
     pub display_migration: bool,
 }
 
@@ -28,6 +30,8 @@ impl Default for AppConfig {
             virtual_size: "1920x1080".into(),
             virtual_gpu: which_exists("gamescope"),
             steam_id: "412830".into(),
+            auto_skip_launcher: true,
+            launcher_size_ratio: 80,
             display_migration: true,
         }
     }
@@ -73,6 +77,7 @@ pub fn load_config() -> AppConfig {
         cfg.selected = 0;
     }
     cfg.amount = cfg.amount.clamp(0, 100);
+    cfg.launcher_size_ratio = cfg.launcher_size_ratio.clamp(30, 100);
     if cfg.fps_index > 6 {
         cfg.fps_index = 4;
     }

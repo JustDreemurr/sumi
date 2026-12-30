@@ -1,11 +1,13 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AppWindow,
   Check,
   Copy,
   FolderOpen,
+  Info,
   RefreshCw,
+  ScanSearch,
   Sparkles,
   Terminal,
 } from "lucide-react";
@@ -50,6 +52,10 @@ interface SourceStageProps {
   onVirtualSizeChange: (v: string) => void;
   virtualGpu: boolean;
   onVirtualGpuChange: (v: boolean) => void;
+  autoSkipLauncher: boolean;
+  onAutoSkipLauncherChange: (v: boolean) => void;
+  launcherSizeRatio: number;
+  onLauncherSizeRatioChange: (v: number) => void;
 
   imagePreview: ImagePreviewData | null;
   onBrowseImage: () => void;
@@ -59,8 +65,11 @@ interface SourceStageProps {
 
   steamId: string;
   onSteamIdChange: (v: string) => void;
-  onCopySteamOption: () => void;
+  onCopySteamOption: (text: string) => void;
 }
+
+const RATIO_PRESETS = [65, 80, 90] as const;
+const STEAM_SIZE_CHOICES = ["auto", "1920x1080", "1280x720", "1600x900"] as const;
 
 export function SourceStage({
   activeTab,
@@ -77,6 +86,10 @@ export function SourceStage({
   onVirtualSizeChange,
   virtualGpu,
   onVirtualGpuChange,
+  autoSkipLauncher,
+  onAutoSkipLauncherChange,
+  launcherSizeRatio,
+  onLauncherSizeRatioChange,
   imagePreview,
   onBrowseImage,
   activeSteps,
@@ -86,12 +99,37 @@ export function SourceStage({
   onSteamIdChange,
   onCopySteamOption,
 }: SourceStageProps) {
-  const [copied, setCopied] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [steamSizeOverride, setSteamSizeOverride] = useState<string>("1920x1080");
 
-  const handleCopy = () => {
-    onCopySteamOption();
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
+  const baseLaunchOption = caps?.steam_launch_option ?? "sumi-steam %command%";
+  const steamCommandLine = useMemo(() => {
+    const envs: string[] = [];
+    if (steamSizeOverride !== "auto") {
+      envs.push(`SUMI_SIZE=${steamSizeOverride}`);
+    }
+    if (!virtualGpu) {
+      envs.push("SUMI_GAMESCOPE=0");
+    }
+    return envs.length > 0 ? `${envs.join(" ")} ${baseLaunchOption}` : baseLaunchOption;
+  }, [steamSizeOverride, virtualGpu, baseLaunchOption]);
+
+  const thresholdPreview = useMemo(() => {
+    const parts = virtualSize.split("x").map(Number);
+    if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) {
+      const mw = Math.round((parts[0] * launcherSizeRatio) / 100);
+      const mh = Math.round((parts[1] * launcherSizeRatio) / 100);
+      return `${mw}×${mh}`;
+    }
+    return `${launcherSizeRatio}%`;
+  }, [virtualSize, launcherSizeRatio]);
+
+  const looksLikeSteamPath = command.toLowerCase().includes("steamapps/common/");
+
+  const handleCopy = (key: string, text: string) => {
+    onCopySteamOption(text);
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey(null), 2000);
   };
 
   return (
@@ -128,7 +166,7 @@ export function SourceStage({
                   </div>
                   <p className="mt-1 max-w-sm text-xs text-muted-foreground">
                     {caps?.has_x11
-                      ? "请先启动游戏并保持窗口未最小化，或从左侧切换至「独立启动」。"
+                      ? "请先启动游戏并保持窗口未最小化，或从左侧切换至「独立启动 / Steam 游戏」。"
                       : "请从左侧切换至「独立启动」通过 Gamescope / Xvfb 隔离运行。"}
                   </p>
                 </div>
@@ -205,7 +243,7 @@ export function SourceStage({
             <CardHeader>
               <CardTitle>独立虚拟显示器启动</CardTitle>
               <CardDescription>
-                在隔离的 Gamescope / Xvfb 显示器中运行游戏并接管输入，适合忽略后台点击的游戏
+                在隔离的 Gamescope / Xvfb 显示器中运行游戏并接管输入，自动区分启动器与游戏本体
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -226,6 +264,44 @@ export function SourceStage({
                     浏览
                   </Button>
                 </div>
+
+                {looksLikeSteamPath && (
+                  <div className="mt-2 rounded-lg border border-sky-500/30 bg-sky-500/8 p-3 text-xs">
+                    <div className="flex items-start gap-2">
+                      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-500" />
+                      <div className="min-w-0 flex-1 space-y-2">
+                        <p className="text-foreground/90">
+                          检测到 Steam 库内程序。带 Steamworks DRM 的游戏直接用 Wine 启动可能转跳至宿主 Steam，建议在 Steam 属性「启动选项」中填入下方参数行以由 Proton 反向接入虚拟屏：
+                        </p>
+                        <div className="flex items-center gap-2">
+                          <Input
+                            readOnly
+                            value={steamCommandLine}
+                            onFocus={(e) => e.currentTarget.select()}
+                            className="h-7 font-mono-num text-[11.5px]"
+                          />
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => handleCopy("virtual-steam", steamCommandLine)}
+                          >
+                            {copiedKey === "virtual-steam" ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-500" />
+                                已复制
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                复制
+                              </>
+                            )}
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-1.5">
@@ -257,26 +333,73 @@ export function SourceStage({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/35 px-3.5 py-3">
-                <div className="flex items-start gap-2.5">
-                  <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-sky-500" />
-                  <div>
-                    <div className="flex items-center gap-2 text-xs font-medium">
-                      Gamescope 硬件加速
-                      <Badge variant={caps?.has_gamescope ? "sky" : "amber"}>
-                        {caps?.has_gamescope ? "零拷贝 DMA-BUF" : "未检测到 gamescope"}
-                      </Badge>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {/* Gamescope toggle */}
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-border bg-muted/35 p-3">
+                  <div className="flex items-start gap-2.5">
+                    <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-sky-500" />
+                    <div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium">
+                        Gamescope 硬件加速
+                        <Badge variant={caps?.has_gamescope ? "sky" : "amber"}>
+                          {caps?.has_gamescope ? "DMA-BUF" : "未安装"}
+                        </Badge>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                        关闭时回退至 Xvfb。Gamescope 模式下支持零拷贝导入与自动切窗。
+                      </p>
                     </div>
-                    <p className="mt-0.5 text-[11.5px] text-muted-foreground">
-                      关闭时自动回退至 Xvfb。选择 Steam 版 Steins;Gate 可执行文件会自动转交 Steam。
-                    </p>
                   </div>
+                  <Switch
+                    checked={virtualGpu}
+                    onCheckedChange={onVirtualGpuChange}
+                    aria-label="启用 Gamescope 硬件加速"
+                  />
                 </div>
-                <Switch
-                  checked={virtualGpu}
-                  onCheckedChange={onVirtualGpuChange}
-                  aria-label="启用 Gamescope 硬件加速"
-                />
+
+                {/* Two-stage Launcher Detection */}
+                <div className="flex flex-col justify-between gap-2.5 rounded-lg border border-border bg-muted/35 p-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <ScanSearch className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+                      <div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium">
+                          自动识别启动器
+                          <Badge variant="emerald" className="font-mono-num">
+                            ≥ {thresholdPreview}
+                          </Badge>
+                        </div>
+                        <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                          小于阈值的 Launcher 窗口原样直通且不全屏；进入游戏本体后自动全屏缩放（F9 可手动切换）。
+                        </p>
+                      </div>
+                    </div>
+                    <Switch
+                      checked={autoSkipLauncher}
+                      onCheckedChange={onAutoSkipLauncherChange}
+                      aria-label="自动识别启动器并跳过缩放"
+                    />
+                  </div>
+
+                  {autoSkipLauncher && (
+                    <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-2">
+                      <span className="text-[11px] text-muted-foreground">判定尺寸阈值</span>
+                      <div className="flex items-center gap-1">
+                        {RATIO_PRESETS.map((r) => (
+                          <Button
+                            key={r}
+                            size="sm"
+                            variant={launcherSizeRatio === r ? "default" : "outline"}
+                            onClick={() => onLauncherSizeRatioChange(r)}
+                            className="h-6 px-2 font-mono-num text-[11px]"
+                          >
+                            {r}%
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             </CardContent>
           </Card>
@@ -329,14 +452,77 @@ export function SourceStage({
         >
           <Card>
             <CardHeader>
-              <CardTitle>Steam 启动集成</CardTitle>
+              <CardTitle>Steam 启动参数与集成</CardTitle>
               <CardDescription>
-                通过 Steam 启动选项接入虚拟显示器，保留 Proton 兼容层与云存档同步
+                将下方 sumi-steam 参数行粘贴至 Steam 游戏「属性 → 通用 → 启动选项」，即可在保留 Proton 与云存档的同时自动进入虚拟屏与两阶段启动器识别
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
+              {/* Exposed copyable sumi-steam launch option builder */}
+              <div className="space-y-3 rounded-lg border border-border bg-muted/35 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label className="text-foreground">Steam 启动选项参数行</Label>
+                  <div className="flex items-center gap-1">
+                    {STEAM_SIZE_CHOICES.map((sz) => (
+                      <Button
+                        key={sz}
+                        size="sm"
+                        variant={steamSizeOverride === sz ? "default" : "outline"}
+                        onClick={() => setSteamSizeOverride(sz)}
+                        className="h-6 px-2 font-mono-num text-[11px]"
+                      >
+                        {sz === "auto" ? `跟随配置 (${virtualSize})` : sz}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <Input
+                    readOnly
+                    aria-label="Steam 启动参数行"
+                    value={steamCommandLine}
+                    onFocus={(e) => e.currentTarget.select()}
+                    className="h-9 font-mono-num text-xs"
+                  />
+                  <Button
+                    variant="default"
+                    onClick={() => handleCopy("steam-main", steamCommandLine)}
+                  >
+                    {copiedKey === "steam-main" ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" />
+                        已复制
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        复制参数
+                      </>
+                    )}
+                  </Button>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-2.5 text-xs">
+                  <div className="flex items-center gap-2 text-muted-foreground">
+                    <ScanSearch className="h-3.5 w-3.5 text-emerald-500" />
+                    <span>
+                      启动器自动直通（尺寸阈值{" "}
+                      <span className="font-mono-num text-foreground">{launcherSizeRatio}%</span>
+                      ，进入游戏本体后自动全屏缩放）
+                    </span>
+                  </div>
+                  <Switch
+                    checked={autoSkipLauncher}
+                    onCheckedChange={onAutoSkipLauncherChange}
+                    aria-label="Steam 模式自动识别启动器"
+                  />
+                </div>
+              </div>
+
+              {/* Steam App ID Quick Launch */}
               <div className="space-y-1.5">
-                <Label htmlFor="sumi-steam-id">Steam App ID</Label>
+                <Label htmlFor="sumi-steam-id">快捷拉起 Steam App ID（可选）</Label>
                 <div className="flex gap-2">
                   <Input
                     id="sumi-steam-id"
@@ -350,33 +536,9 @@ export function SourceStage({
                     Steins;Gate · 412830
                   </Button>
                 </div>
-              </div>
-
-              <div className="rounded-lg border border-border bg-muted/35 p-3.5">
-                <div className="mb-2 flex items-center justify-between text-xs">
-                  <span className="font-medium">Steam 启动选项</span>
-                  <span className="text-[11px] text-muted-foreground">
-                    游戏右键 → 属性 → 通用 → 启动选项
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <code className="flex-1 truncate rounded-md border border-border bg-background px-3 py-1.5 font-mono-num text-xs">
-                    {caps?.steam_launch_option ?? "sumi-steam %command%"}
-                  </code>
-                  <Button variant="outline" onClick={handleCopy}>
-                    {copied ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-emerald-500" />
-                        已复制
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" />
-                        复制
-                      </>
-                    )}
-                  </Button>
-                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  在 Steam 设置好上述启动参数后，直接从 Steam 点「开始游戏」或点击右上角「通过 Steam 启动」均会生效。
+                </p>
               </div>
             </CardContent>
           </Card>

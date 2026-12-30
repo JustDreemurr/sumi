@@ -26,6 +26,8 @@ export interface AppConfig {
   virtual_size: string;
   virtual_gpu: boolean;
   steam_id: string;
+  auto_skip_launcher: boolean;
+  launcher_size_ratio: number;
   display_migration: boolean;
 }
 
@@ -51,6 +53,7 @@ export interface SystemCapabilities {
   has_xvfb: boolean;
   has_wine: boolean;
   has_steam: boolean;
+  sumi_steam_path: string;
   steam_launch_option: string;
   config_path: string;
   initial_steam_id: string | null;

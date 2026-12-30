@@ -51,3 +51,42 @@ fn estimate_chain_pipeline_and_size_guard() {
     let defs = default_profiles();
     assert_eq!(defs.len(), 6);
 }
+
+#[test]
+fn classifies_launcher_vs_game_windows_universally() {
+    use sumi_lib::capture::{classify_window_role, WindowRole};
+
+    let target_1080p = Size2D::new(1920, 1080);
+
+    // Small Steins;Gate launcher -> Launcher
+    assert_eq!(
+        classify_window_role(Size2D::new(720, 480), target_1080p, 80, false, "Launcher.exe"),
+        WindowRole::Launcher
+    );
+    // Small unnamed config window -> Launcher
+    assert_eq!(
+        classify_window_role(Size2D::new(800, 600), target_1080p, 80, false, "game.exe"),
+        WindowRole::Launcher
+    );
+    // Actual 1080p game window -> Game
+    assert_eq!(
+        classify_window_role(Size2D::new(1920, 1080), target_1080p, 80, false, "Game.exe"),
+        WindowRole::Game
+    );
+    // Native dialog even if large -> Launcher
+    assert_eq!(
+        classify_window_role(Size2D::new(1920, 1080), target_1080p, 80, true, "Game.exe"),
+        WindowRole::Launcher
+    );
+    // Retro 1280x720 game in 1280x720 virtual screen -> Game
+    assert_eq!(
+        classify_window_role(
+            Size2D::new(1280, 720),
+            Size2D::new(1280, 720),
+            80,
+            false,
+            "bgi.exe"
+        ),
+        WindowRole::Game
+    );
+}

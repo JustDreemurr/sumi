@@ -17,7 +17,9 @@ if [[ -x "$here/sumi" ]]; then
   bin="$here/sumi"
 elif [[ -x "$here/src-tauri/target/release/sumi" ]]; then
   bin="$here/src-tauri/target/release/sumi"
+elif [[ -x "$here/src-tauri/target/debug/sumi" ]]; then
+  bin="$here/src-tauri/target/debug/sumi"
 else
   bin="sumi"
 fi
-exec "$bin" --virtual "${SUMI_SIZE:-1920x1080}" -- "$@"
+exec "$bin" --virtual "${SUMI_SIZE:-auto}" -- "$@"

@@ -29,6 +29,72 @@ unsafe extern "C" fn handle_error(d: *mut Display, e: *mut XErrorEvent) -> std::
     0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowRole {
+    Launcher,
+    Game,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveClientMeta {
+    pub window: Window,
+    pub width: u32,
+    pub height: u32,
+    pub is_dialog: bool,
+    pub process_name: String,
+    pub role: WindowRole,
+}
+
+pub fn classify_window_role(
+    win_size: Size2D,
+    target_size: Size2D,
+    ratio_pct: u32,
+    is_dialog: bool,
+    process_name: &str,
+) -> WindowRole {
+    if win_size.is_empty() {
+        return WindowRole::Launcher;
+    }
+    if is_dialog {
+        return WindowRole::Launcher;
+    }
+
+    let lower = process_name.to_ascii_lowercase();
+    let looks_like_launcher_proc = [
+        "launcher",
+        "config",
+        "setting",
+        "setup",
+        "updater",
+        "patcher",
+        "crash",
+        "envset",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+
+    if !target_size.is_empty() {
+        let pct = ratio_pct.clamp(30, 100) as u64;
+        let min_w = ((target_size.width as u64) * pct / 100).max(1) as u32;
+        let min_h = ((target_size.height as u64) * pct / 100).max(1) as u32;
+        if win_size.width < min_w || win_size.height < min_h {
+            return WindowRole::Launcher;
+        }
+        // If window completely fills target screen (e.g. 1920x1080), treat as Game even if launched via wrapper
+        if win_size.width >= target_size.width.saturating_sub(8)
+            && win_size.height >= target_size.height.saturating_sub(8)
+        {
+            return WindowRole::Game;
+        }
+    }
+
+    if looks_like_launcher_proc {
+        return WindowRole::Launcher;
+    }
+
+    WindowRole::Game
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub id: u64,
@@ -373,9 +439,83 @@ impl Source {
     }
 
     pub fn select_client(&mut self) -> bool {
+        self.select_client_with_target(Size2D::new(0, 0), 80)
+    }
+
+    pub fn select_client_with_target(&mut self, target_size: Size2D, ratio_pct: u32) -> bool {
         if self.display.is_null() {
             return false;
         }
+        let Some(best) = self.pick_best_client(target_size, ratio_pct) else {
+            if self.win != 0 {
+                self.detach();
+                return true;
+            }
+            return false;
+        };
+        if best.window == self.win {
+            return false;
+        }
+        self.detach();
+        if best.window != 0 {
+            self.attach(best.window);
+        }
+        true
+    }
+
+    pub fn inspect_active_client(
+        &self,
+        target_size: Size2D,
+        ratio_pct: u32,
+    ) -> Option<ActiveClientMeta> {
+        if self.display.is_null() {
+            return None;
+        }
+        if self.headless && self.win != 0 {
+            return self.read_client_meta(self.win, target_size, ratio_pct);
+        }
+        self.pick_best_client(target_size, ratio_pct)
+    }
+
+    fn read_client_meta(
+        &self,
+        w: Window,
+        target_size: Size2D,
+        ratio_pct: u32,
+    ) -> Option<ActiveClientMeta> {
+        unsafe {
+            let mut a: XWindowAttributes = std::mem::zeroed();
+            if XGetWindowAttributes(self.display, w, &mut a) == 0
+                || a.c_class != InputOutput
+                || a.map_state != IsViewable
+                || a.width < 64
+                || a.height < 48
+                || (a.depth != 24 && a.depth != 32)
+            {
+                return None;
+            }
+            let is_dialog = self.is_dialog_window(w);
+            let process_name = self.window_process_name(w);
+            let win_size = Size2D::new(a.width as u32, a.height as u32);
+            let role = classify_window_role(
+                win_size,
+                target_size,
+                ratio_pct,
+                is_dialog,
+                &process_name,
+            );
+            Some(ActiveClientMeta {
+                window: w,
+                width: win_size.width,
+                height: win_size.height,
+                is_dialog,
+                process_name,
+                role,
+            })
+        }
+    }
+
+    fn pick_best_client(&self, target_size: Size2D, ratio_pct: u32) -> Option<ActiveClientMeta> {
         unsafe {
             let mut focused: Window = 0;
             let mut revert: i32 = 0;
@@ -393,44 +533,149 @@ impl Source {
                 &mut count,
             ) == 0
             {
-                return false;
+                return None;
             }
 
-            let mut best: Window = 0;
-            let mut score: i64 = 0;
+            let mut best: Option<ActiveClientMeta> = None;
+            let mut best_score: i64 = -1;
             for i in 0..count as usize {
                 let w = *children.add(i);
-                let mut a: XWindowAttributes = std::mem::zeroed();
-                if XGetWindowAttributes(self.display, w, &mut a) == 0
-                    || a.c_class != InputOutput
-                    || a.map_state != IsViewable
-                    || a.width < 64
-                    || a.height < 48
-                    || (a.depth != 24 && a.depth != 32)
-                {
+                let Some(meta) = self.read_client_meta(w, target_size, ratio_pct) else {
                     continue;
+                };
+                let mut rank = (meta.width as i64) * (meta.height as i64);
+                // Strongly prefer actual Game windows over Launcher / dialog windows
+                if meta.role == WindowRole::Game {
+                    rank += 1i64 << 36;
                 }
-                let mut rank = (a.width as i64) * (a.height as i64);
                 if w == focused {
-                    rank += 1i64 << 33;
+                    rank += 1i64 << 32;
                 }
-                if rank >= score {
-                    best = w;
-                    score = rank;
+                if rank >= best_score {
+                    best_score = rank;
+                    best = Some(meta);
                 }
             }
             if !children.is_null() {
                 XFree(children as *mut _);
             }
-            if best == self.win {
-                return false;
-            }
-            self.detach();
-            if best != 0 {
-                self.attach(best);
-            }
-            true
+            best
         }
+    }
+
+    unsafe fn is_dialog_window(&self, w: Window) -> bool {
+        // Check WM_TRANSIENT_FOR
+        let transient_atom = XInternAtom(self.display, c"WM_TRANSIENT_FOR".as_ptr(), False);
+        let (mut t, mut f, mut n, mut left) = (0, 0, 0, 0);
+        let mut data: *mut u8 = std::ptr::null_mut();
+        XGetWindowProperty(
+            self.display,
+            w,
+            transient_atom,
+            0,
+            4,
+            False,
+            AnyPropertyType,
+            &mut t,
+            &mut f,
+            &mut n,
+            &mut left,
+            &mut data,
+        );
+        let has_transient = !data.is_null() && n > 0;
+        if !data.is_null() {
+            XFree(data as *mut _);
+        }
+        if has_transient {
+            return true;
+        }
+
+        // Check _NET_WM_WINDOW_TYPE against dialog/utility/splash atoms
+        let type_atom = XInternAtom(self.display, c"_NET_WM_WINDOW_TYPE".as_ptr(), False);
+        let dialog_atom = XInternAtom(self.display, c"_NET_WM_WINDOW_TYPE_DIALOG".as_ptr(), False);
+        let utility_atom =
+            XInternAtom(self.display, c"_NET_WM_WINDOW_TYPE_UTILITY".as_ptr(), False);
+        let splash_atom = XInternAtom(self.display, c"_NET_WM_WINDOW_TYPE_SPLASH".as_ptr(), False);
+
+        let mut data2: *mut u8 = std::ptr::null_mut();
+        let (mut t2, mut f2, mut n2, mut left2) = (0, 0, 0, 0);
+        XGetWindowProperty(
+            self.display,
+            w,
+            type_atom,
+            0,
+            16,
+            False,
+            AnyPropertyType,
+            &mut t2,
+            &mut f2,
+            &mut n2,
+            &mut left2,
+            &mut data2,
+        );
+        let mut dialog = false;
+        if !data2.is_null() && f2 == 32 && n2 > 0 {
+            let atoms = std::slice::from_raw_parts(data2 as *const Atom, n2 as usize);
+            dialog = atoms
+                .iter()
+                .any(|&a| a == dialog_atom || a == utility_atom || a == splash_atom);
+        }
+        if !data2.is_null() {
+            XFree(data2 as *mut _);
+        }
+        dialog
+    }
+
+    unsafe fn window_process_name(&self, w: Window) -> String {
+        let pid_atom = XInternAtom(self.display, c"_NET_WM_PID".as_ptr(), False);
+        let (mut t, mut f, mut n, mut left) = (0, 0, 0, 0);
+        let mut data: *mut u8 = std::ptr::null_mut();
+        XGetWindowProperty(
+            self.display,
+            w,
+            pid_atom,
+            0,
+            4,
+            False,
+            AnyPropertyType,
+            &mut t,
+            &mut f,
+            &mut n,
+            &mut left,
+            &mut data,
+        );
+        let pid = if !data.is_null() && f == 32 && n > 0 {
+            Some(*(data as *const u32))
+        } else {
+            None
+        };
+        if !data.is_null() {
+            XFree(data as *mut _);
+        }
+
+        if let Some(pid) = pid {
+            if let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+                let parts: Vec<String> = bytes
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).to_string())
+                    .collect();
+                // Prefer any `.exe` basename for Wine/Proton processes
+                for part in &parts {
+                    if part.to_ascii_lowercase().ends_with(".exe") {
+                        let base = part
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(part);
+                        return base.to_string();
+                    }
+                }
+                if let Some(first) = parts.first() {
+                    return first.rsplit('/').next().unwrap_or(first).to_string();
+                }
+            }
+        }
+        String::new()
     }
 
     pub fn launch(
