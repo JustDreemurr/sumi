@@ -46,6 +46,8 @@ const fallbackConfig: AppConfig = {
   full: true,
   virtual_size: "1920x1080",
   virtual_gpu: true,
+  wine_prefix: "",
+  proton_path: "",
   steam_id: "412830",
   auto_skip_launcher: true,
   launcher_size_ratio: 80,
@@ -80,6 +82,11 @@ export async function getSystemCapabilities(): Promise<SystemCapabilities> {
   return invoke<SystemCapabilities>("get_system_capabilities");
 }
 
+export async function listProtonRunners(): Promise<string[]> {
+  if (!isTauriEnv()) return [];
+  return invoke<string[]>("list_proton_runners");
+}
+
 export async function listWindows(): Promise<WindowInfo[]> {
   if (!isTauriEnv()) {
     return [
@@ -111,7 +118,14 @@ export async function exportProfileToFile(index: number, path: string): Promise<
 
 export type LaunchPayload =
   | { tab: "window"; window_id: number }
-  | { tab: "virtual"; command: string; resolution: string; use_gamescope: boolean }
+  | {
+      tab: "virtual";
+      command: string;
+      resolution: string;
+      use_gamescope: boolean;
+      wine_prefix: string;
+      proton_path: string;
+    }
   | { tab: "image"; path: string }
   | { tab: "steam"; app_id: string };
 
@@ -133,6 +147,12 @@ export async function resumeLiveViewer(): Promise<void> {
 export async function stopLiveViewer(): Promise<void> {
   if (!isTauriEnv()) return;
   return invoke<void>("stop_live_viewer");
+}
+
+export async function pickDirectory(title: string): Promise<string | null> {
+  if (!isTauriEnv()) return null;
+  const res = await open({ title, directory: true, multiple: false });
+  return typeof res === "string" ? res : null;
 }
 
 export async function pickFile(

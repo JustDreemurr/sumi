@@ -39,6 +39,10 @@ pub enum ViewerSource {
         resolution: String,
         use_gamescope: bool,
         wrapped: bool,
+        #[serde(default)]
+        wine_prefix: Option<String>,
+        #[serde(default)]
+        proton_path: Option<String>,
     },
 }
 
@@ -209,6 +213,8 @@ impl ViewerApp {
                 resolution,
                 use_gamescope,
                 wrapped,
+                wine_prefix,
+                proton_path,
             } => {
                 let mut s = Source::default();
                 if !s.launch(
@@ -217,6 +223,8 @@ impl ViewerApp {
                     *use_gamescope,
                     spec.fps,
                     *wrapped,
+                    wine_prefix.as_deref(),
+                    proton_path.as_deref(),
                 ) {
                     return Err(if s.error.is_empty() {
                         "无法启动虚拟显示器".into()

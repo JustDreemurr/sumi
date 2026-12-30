@@ -29,8 +29,10 @@ import {
   importProfilesFromFile,
   launchViewer,
   listMonitors,
+  listProtonRunners,
   listWindows,
   minimizeWindow,
+  pickDirectory,
   pickFile,
   pickSaveFile,
   readImagePreview,
@@ -80,6 +82,7 @@ export default function App() {
 
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [selectedMonitor, setSelectedMonitor] = useState(0);
+  const [protonRunners, setProtonRunners] = useState<string[]>([]);
 
   const [activeTab, setActiveTab] = useState<SourceTab>("window");
   const [command, setCommand] = useState("");
@@ -136,16 +139,18 @@ export default function App() {
   useEffect(() => {
     let active = true;
     (async () => {
-      const [cfg, sysCaps, mons, wins] = await Promise.all([
+      const [cfg, sysCaps, mons, wins, protons] = await Promise.all([
         getConfig(),
         getSystemCapabilities(),
         listMonitors(),
         refreshWindows(),
+        listProtonRunners(),
       ]);
       if (!active) return;
       setConfig(cfg);
       setCaps(sysCaps);
       setMonitors(mons);
+      setProtonRunners(protons);
 
       if (sysCaps.initial_steam_id) {
         setActiveTab("steam");
@@ -234,6 +239,18 @@ export default function App() {
   const handleBrowseGame = async () => {
     const path = await pickFile("选择游戏程序");
     if (path) setCommand(`"${path}"`);
+  };
+
+  const handleBrowseWinePrefix = async () => {
+    if (!config) return;
+    const dir = await pickDirectory("选择 Wine 前缀或 compatdata 目录");
+    if (dir) void persistConfig({ ...config, wine_prefix: dir });
+  };
+
+  const handleBrowseProtonPath = async () => {
+    if (!config) return;
+    const dir = await pickDirectory("选择 Proton 安装目录");
+    if (dir) void persistConfig({ ...config, proton_path: dir });
   };
 
   const handleBrowseImage = async () => {
@@ -367,6 +384,8 @@ export default function App() {
           command,
           resolution: config.virtual_size,
           use_gamescope: config.virtual_gpu,
+          wine_prefix: config.wine_prefix,
+          proton_path: config.proton_path,
         });
       } else if (activeTab === "image") {
         if (!imagePreview) throw new Error("请先选择一张游戏截图");
@@ -557,6 +576,13 @@ export default function App() {
                   onVirtualSizeChange={(v) => void persistConfig({ ...config, virtual_size: v })}
                   virtualGpu={config.virtual_gpu}
                   onVirtualGpuChange={(v) => void persistConfig({ ...config, virtual_gpu: v })}
+                  winePrefix={config.wine_prefix}
+                  onWinePrefixChange={(v) => void persistConfig({ ...config, wine_prefix: v })}
+                  onBrowseWinePrefix={() => void handleBrowseWinePrefix()}
+                  protonPath={config.proton_path}
+                  onProtonPathChange={(v) => void persistConfig({ ...config, proton_path: v })}
+                  onBrowseProtonPath={() => void handleBrowseProtonPath()}
+                  protonRunners={protonRunners}
                   autoSkipLauncher={config.auto_skip_launcher}
                   onAutoSkipLauncherChange={(v) =>
                     void persistConfig({ ...config, auto_skip_launcher: v })

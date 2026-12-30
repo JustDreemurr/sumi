@@ -51,6 +51,8 @@ fn main() {
                 resolution,
                 use_gamescope,
                 wrapped: true,
+                wine_prefix: None,
+                proton_path: None,
             },
             profiles: cfg.profiles,
             selected: cfg.selected,
@@ -106,6 +108,16 @@ fn main() {
                 resolution: cfg.virtual_size,
                 use_gamescope: cfg.virtual_gpu,
                 wrapped: false,
+                wine_prefix: if cfg.wine_prefix.trim().is_empty() {
+                    None
+                } else {
+                    Some(cfg.wine_prefix)
+                },
+                proton_path: if cfg.proton_path.trim().is_empty() {
+                    None
+                } else {
+                    Some(cfg.proton_path)
+                },
             },
             profiles: cfg.profiles,
             selected: cfg.selected,

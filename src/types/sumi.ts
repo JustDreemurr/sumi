@@ -25,6 +25,8 @@ export interface AppConfig {
   full: boolean;
   virtual_size: string;
   virtual_gpu: boolean;
+  wine_prefix: string;
+  proton_path: string;
   steam_id: string;
   auto_skip_launcher: boolean;
   launcher_size_ratio: number;

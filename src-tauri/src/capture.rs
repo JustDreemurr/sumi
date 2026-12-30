@@ -697,6 +697,8 @@ impl Source {
         use_gamescope: bool,
         fps: u32,
         native_command: bool,
+        wine_prefix: Option<&str>,
+        proton_path: Option<&str>,
     ) -> bool {
         if args.is_empty() {
             self.error = "请填写游戏命令".into();
@@ -825,19 +827,60 @@ impl Source {
         };
 
         let mut exe = args.remove(0);
+        let mut work_dir: Option<std::path::PathBuf> = None;
+        let mut using_proton_script = false;
+
+        let prefix_clean = wine_prefix.map(str::trim).filter(|s| !s.is_empty());
+        let proton_clean = proton_path.map(str::trim).filter(|s| !s.is_empty());
+
         if !native_command && exe.to_ascii_lowercase().ends_with(".exe") {
-            let abs = std::fs::canonicalize(&exe)
-                .unwrap_or_else(|_| Path::new(&exe).to_path_buf())
-                .to_string_lossy()
-                .to_string();
-            args.insert(0, abs);
-            exe = "wine".into();
+            let abs_path =
+                std::fs::canonicalize(&exe).unwrap_or_else(|_| Path::new(&exe).to_path_buf());
+            if let Some(parent) = abs_path.parent() {
+                work_dir = Some(parent.to_path_buf());
+            }
+            let abs = abs_path.to_string_lossy().to_string();
+
+            if let Some(runner) = proton_clean {
+                let rp = Path::new(runner);
+                if rp.is_dir() && rp.join("proton").is_file() {
+                    exe = rp.join("proton").to_string_lossy().to_string();
+                    args.insert(0, abs);
+                    args.insert(0, "run".into());
+                    using_proton_script = true;
+                } else if rp.is_file()
+                    && rp
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.eq_ignore_ascii_case("proton"))
+                        .unwrap_or(false)
+                {
+                    exe = runner.to_string();
+                    args.insert(0, abs);
+                    args.insert(0, "run".into());
+                    using_proton_script = true;
+                } else if rp.is_dir() && rp.join("files/bin/wine").is_file() {
+                    exe = rp.join("files/bin/wine").to_string_lossy().to_string();
+                    args.insert(0, abs);
+                } else if rp.is_dir() && rp.join("bin/wine").is_file() {
+                    exe = rp.join("bin/wine").to_string_lossy().to_string();
+                    args.insert(0, abs);
+                } else {
+                    exe = runner.to_string();
+                    args.insert(0, abs);
+                }
+            } else {
+                args.insert(0, abs);
+                exe = "wine".into();
+            }
         }
 
         let mut game = Command::new(&exe);
         game.args(&args);
 
-        if exe == "wine" {
+        if let Some(dir) = work_dir {
+            game.current_dir(dir);
+        } else if exe == "wine" {
             if let Some(first) = args.first() {
                 let p = Path::new(first);
                 if p.is_absolute() {
@@ -846,6 +889,37 @@ impl Source {
                     }
                 }
             }
+        }
+
+        if using_proton_script {
+            let compat_data = if let Some(pfx) = prefix_clean {
+                let p = Path::new(pfx);
+                if p.file_name().and_then(|n| n.to_str()) == Some("pfx") {
+                    p.parent().unwrap_or(p).to_path_buf()
+                } else {
+                    p.to_path_buf()
+                }
+            } else {
+                dirs::data_local_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+                    .join("Sumi")
+                    .join("compatdata")
+            };
+            let _ = std::fs::create_dir_all(&compat_data);
+            game.env("STEAM_COMPAT_DATA_PATH", &compat_data);
+            let steam_root = dirs::home_dir()
+                .map(|h| {
+                    let a = h.join(".local/share/Steam");
+                    if a.is_dir() {
+                        a
+                    } else {
+                        h.join(".steam/steam")
+                    }
+                })
+                .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+            game.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root);
+        } else if let Some(pfx) = prefix_clean {
+            game.env("WINEPREFIX", pfx);
         }
 
         // Restore Steam wrapper saved env vars

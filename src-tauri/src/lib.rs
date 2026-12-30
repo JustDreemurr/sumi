@@ -85,6 +85,10 @@ pub enum LaunchRequest {
         command: String,
         resolution: String,
         use_gamescope: bool,
+        #[serde(default)]
+        wine_prefix: String,
+        #[serde(default)]
+        proton_path: String,
     },
     Image {
         path: String,
@@ -199,6 +203,35 @@ fn get_system_capabilities(state: State<AppState>) -> SystemCapabilities {
         config_path: config::config_path().display().to_string(),
         initial_steam_id: initial,
     }
+}
+
+#[tauri::command]
+fn list_proton_runners() -> Vec<String> {
+    let mut found = Vec::new();
+    let mut dirs_to_scan: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        dirs_to_scan.push(home.join(".steam/root/compatibilitytools.d"));
+        dirs_to_scan.push(home.join(".local/share/Steam/compatibilitytools.d"));
+        dirs_to_scan.push(home.join(".local/share/Steam/steamapps/common"));
+    }
+    dirs_to_scan.push(std::path::PathBuf::from("/usr/share/steam/compatibilitytools.d"));
+
+    for dir in dirs_to_scan {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.join("proton").is_file() {
+                    let canonical = std::fs::canonicalize(&p).unwrap_or(p);
+                    let s = canonical.display().to_string();
+                    if !found.contains(&s) {
+                        found.push(s);
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 #[tauri::command]
@@ -354,6 +387,8 @@ fn launch_viewer(
             command,
             resolution,
             use_gamescope,
+            wine_prefix,
+            proton_path,
         } => {
             let args = split_command(&command);
             if args.is_empty() {
@@ -365,6 +400,16 @@ fn launch_viewer(
                 resolution,
                 use_gamescope,
                 wrapped: false,
+                wine_prefix: if wine_prefix.trim().is_empty() {
+                    None
+                } else {
+                    Some(wine_prefix)
+                },
+                proton_path: if proton_path.trim().is_empty() {
+                    None
+                } else {
+                    Some(proton_path)
+                },
             }
         }
         LaunchRequest::Image { path } => {
@@ -564,6 +609,7 @@ pub fn run_tauri_app(initial_steam_id: Option<String>) {
             get_config,
             update_config,
             get_system_capabilities,
+            list_proton_runners,
             list_windows,
             list_monitors,
             estimate_chain_cmd,

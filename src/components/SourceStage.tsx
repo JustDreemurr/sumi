@@ -10,6 +10,7 @@ import {
   ScanSearch,
   Sparkles,
   Terminal,
+  Wrench,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -22,6 +23,13 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
   RESOLUTION_PRESETS,
@@ -52,6 +60,13 @@ interface SourceStageProps {
   onVirtualSizeChange: (v: string) => void;
   virtualGpu: boolean;
   onVirtualGpuChange: (v: boolean) => void;
+  winePrefix: string;
+  onWinePrefixChange: (v: string) => void;
+  onBrowseWinePrefix: () => void;
+  protonPath: string;
+  onProtonPathChange: (v: string) => void;
+  onBrowseProtonPath: () => void;
+  protonRunners: string[];
   autoSkipLauncher: boolean;
   onAutoSkipLauncherChange: (v: boolean) => void;
   launcherSizeRatio: number;
@@ -86,6 +101,13 @@ export function SourceStage({
   onVirtualSizeChange,
   virtualGpu,
   onVirtualGpuChange,
+  winePrefix,
+  onWinePrefixChange,
+  onBrowseWinePrefix,
+  protonPath,
+  onProtonPathChange,
+  onBrowseProtonPath,
+  protonRunners,
   autoSkipLauncher,
   onAutoSkipLauncherChange,
   launcherSizeRatio,
@@ -330,6 +352,85 @@ export function SourceStage({
                     className="h-7 w-28 font-mono-num text-xs"
                     placeholder="1280x720"
                   />
+                </div>
+              </div>
+
+              {/* Wine Prefix & Proton Runner */}
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="sumi-wine-prefix" className="flex items-center gap-1.5">
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Wine 前缀（WINEPREFIX / compatdata）
+                  </Label>
+                  <div className="flex gap-1.5">
+                    <Input
+                      id="sumi-wine-prefix"
+                      value={winePrefix}
+                      onChange={(e) => onWinePrefixChange(e.target.value)}
+                      placeholder="留空默认 ~/.wine（Proton 可选 compatdata 或 pfx）"
+                      className="font-mono-num text-xs"
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={onBrowseWinePrefix}
+                      className="h-8 shrink-0 px-2.5"
+                    >
+                      选择
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="sumi-proton-path" className="flex items-center gap-1.5">
+                      <Wrench className="h-3.5 w-3.5" />
+                      Proton / Wine 路径
+                    </Label>
+                    {protonRunners.length > 0 && (
+                      <Select
+                        value={
+                          protonPath === ""
+                            ? "__system__"
+                            : protonRunners.includes(protonPath)
+                              ? protonPath
+                              : undefined
+                        }
+                        onValueChange={(v) =>
+                          onProtonPathChange(v === "__system__" ? "" : v)
+                        }
+                      >
+                        <SelectTrigger className="h-6 w-auto max-w-[160px] gap-1 px-2 text-[11px]">
+                          <SelectValue placeholder="快速选择已安装 Proton" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__system__">系统默认 Wine</SelectItem>
+                          {protonRunners.map((r) => (
+                            <SelectItem key={r} value={r}>
+                              {r.split("/").pop() ?? r}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    )}
+                  </div>
+                  <div className="flex gap-1.5">
+                    <Input
+                      id="sumi-proton-path"
+                      value={protonPath}
+                      onChange={(e) => onProtonPathChange(e.target.value)}
+                      placeholder="留空使用系统 wine（支持 Proton 目录或 proton/wine 路径）"
+                      className="font-mono-num text-xs"
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={onBrowseProtonPath}
+                      className="h-8 shrink-0 px-2.5"
+                    >
+                      选择
+                    </Button>
+                  </div>
                 </div>
               </div>
 
