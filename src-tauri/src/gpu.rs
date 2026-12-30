@@ -2,13 +2,15 @@ use crate::chain::Size2D;
 use crate::x11_ffi::*;
 use glow::HasContext;
 use std::ffi::{c_void, CStr};
-use std::os::unix::io::RawFd;
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
-/// A named XComposite pixmap can live across many presentations. Keep its
-/// DMA-BUF open so that an OpenGL context can import the storage zero-copy.
+/// Keep the exported DMA-BUF open for the lifetime of its EGL import.
 pub struct GpuFrame {
-    pub fd: RawFd,
+    file: File,
+    storage: Option<(u64, u64)>,
     pub size: Size2D,
     pub pitch: u32,
     pub offset: u32,
@@ -16,19 +18,45 @@ pub struct GpuFrame {
     pub depth: u8,
 }
 
-impl Drop for GpuFrame {
-    fn drop(&mut self) {
-        if self.fd >= 0 {
-            unsafe {
-                libc::close(self.fd);
-            }
-        }
-    }
-}
-
 pub type SharedFrame = Arc<GpuFrame>;
 
 impl GpuFrame {
+    pub(crate) fn new(
+        file: File,
+        size: Size2D,
+        pitch: u32,
+        offset: u32,
+        modifier: u64,
+        depth: u8,
+    ) -> Self {
+        // A DRI3 export gets a fresh fd even when the same swapchain buffer
+        // comes around again. Keep the fd alive so its inode can't be recycled.
+        let storage = file
+            .metadata()
+            .ok()
+            .filter(|m| m.ino() != 0)
+            .map(|m| (m.dev(), m.ino()));
+        Self {
+            file,
+            storage,
+            size,
+            pitch,
+            offset,
+            modifier,
+            depth,
+        }
+    }
+
+    pub(crate) fn same_storage(&self, other: &Self) -> bool {
+        self.storage.is_some()
+            && self.storage == other.storage
+            && self.size == other.size
+            && self.pitch == other.pitch
+            && self.offset == other.offset
+            && self.modifier == other.modifier
+            && self.depth == other.depth
+    }
+
     /// Import this DMA-BUF as an OpenGL texture using EGL_EXT_image_dma_buf_import
     /// and GL_EXT_EGL_image_storage (with GL_OES_EGL_image fallback).
     pub unsafe fn import_texture(&self, gl: &glow::Context) -> Option<glow::Texture> {
@@ -102,7 +130,7 @@ impl GpuFrame {
             EGL_LINUX_DRM_FOURCC_EXT,
             fourcc,
             EGL_DMA_BUF_PLANE0_FD_EXT,
-            self.fd as EGLint,
+            self.file.as_raw_fd() as EGLint,
             EGL_DMA_BUF_PLANE0_OFFSET_EXT,
             self.offset as EGLint,
             EGL_DMA_BUF_PLANE0_PITCH_EXT,

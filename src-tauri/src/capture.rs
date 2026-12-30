@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::FromRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -147,7 +148,9 @@ impl CpuFrame {
 
 struct ShmCapture {
     img: *mut XImage,
-    info: XShmSegmentInfo,
+    // XShmCreateImage retains this address in XImage::obdata until XDestroyImage.
+    // Moving the capture into Source must not move the segment descriptor.
+    info: Box<XShmSegmentInfo>,
     width: u32,
     height: u32,
     depth: u32,
@@ -161,19 +164,19 @@ impl ShmCapture {
         height: u32,
         depth: u32,
     ) -> Option<Self> {
-        let mut info = XShmSegmentInfo {
+        let mut info = Box::new(XShmSegmentInfo {
             shmseg: 0,
             shmid: -1,
             shmaddr: std::ptr::null_mut(),
             read_only: False,
-        };
+        });
         let img = XShmCreateImage(
             display,
             visual,
             depth,
             ZPixmap,
             std::ptr::null_mut(),
-            &mut info,
+            info.as_mut(),
             width,
             height,
         );
@@ -201,7 +204,7 @@ impl ShmCapture {
         (*img).data = info.shmaddr;
 
         LAST_ERROR.store(0, Ordering::SeqCst);
-        let attached = XShmAttach(display, &mut info);
+        let attached = XShmAttach(display, info.as_mut());
         XSync(display, False);
         // Mark segment for automatic deletion once detached or process exits
         libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
@@ -223,7 +226,7 @@ impl ShmCapture {
 
     unsafe fn destroy(mut self, display: *mut Display) {
         if !display.is_null() {
-            XShmDetach(display, &mut self.info);
+            XShmDetach(display, self.info.as_mut());
         }
         if !self.info.shmaddr.is_null() {
             libc::shmdt(self.info.shmaddr as *const libc::c_void);
@@ -248,6 +251,9 @@ struct CachedAtoms {
 }
 
 pub enum GrabResult {
+    /// Nothing to read yet. Keep polling for damage.
+    Idle,
+    /// A read completed, but the pixels are identical to the preceding frame.
     Unchanged,
     Updated,
     Closed(String),
@@ -272,7 +278,6 @@ pub struct Source {
     pub keys: HashSet<u32>,
     pub buttons: HashSet<u32>,
     pub dma_possible: bool,
-    pub dma: Option<SharedFrame>,
     pub shm_possible: bool,
     shm: Option<ShmCapture>,
     attr_valid: bool,
@@ -281,8 +286,6 @@ pub struct Source {
     win_visual: *mut Visual,
     atoms: CachedAtoms,
     logged_backend: bool,
-    attached_at: Option<Instant>,
-    rebound_after_attach: bool,
     pub error: String,
     pub last_exit_code: Option<i32>,
 }
@@ -308,7 +311,6 @@ impl Default for Source {
             keys: HashSet::new(),
             buttons: HashSet::new(),
             dma_possible: std::env::var_os("SUMI_CPU_CAPTURE").is_none(),
-            dma: None,
             shm_possible: true,
             shm: None,
             attr_valid: false,
@@ -317,8 +319,6 @@ impl Default for Source {
             win_visual: std::ptr::null_mut(),
             atoms: CachedAtoms::default(),
             logged_backend: false,
-            attached_at: None,
-            rebound_after_attach: false,
             error: String::new(),
             last_exit_code: None,
         }
@@ -602,11 +602,8 @@ impl Source {
         self.pix = 0;
         self.win = 0;
         self.size = Size2D::new(0, 0);
-        self.dma = None;
         self.attr_valid = false;
         self.logged_backend = false;
-        self.attached_at = None;
-        self.rebound_after_attach = false;
         if !self.display.is_null() {
             if let Some(shm) = self.shm.take() {
                 unsafe { shm.destroy(self.display) };
@@ -1281,8 +1278,6 @@ impl Source {
         self.win = w;
         self.attr_valid = false;
         self.logged_backend = false;
-        self.attached_at = Some(Instant::now());
-        self.rebound_after_attach = false;
         unsafe {
             let (mut e, mut b) = (0, 0);
             if self.win == 0 || XCompositeQueryExtension(self.display, &mut e, &mut b) == 0 {
@@ -1316,12 +1311,11 @@ impl Source {
         }
     }
 
-    fn export_pixmap(&mut self) {
-        self.dma = None;
+    fn export_pixmap(&mut self) -> Option<GpuFrame> {
         unsafe {
             let conn = XGetXCBConnection(self.display);
             if conn.is_null() {
-                return;
+                return None;
             }
             let ext = xcb_get_extension_data(
                 conn,
@@ -1329,7 +1323,7 @@ impl Source {
             );
             if ext.is_null() || (*ext).present == 0 {
                 self.dma_possible = false;
-                return;
+                return None;
             }
             let mut err: *mut xcb_generic_error_t = std::ptr::null_mut();
             let cookie = xcb_dri3_buffers_from_pixmap(conn, self.pix as xcb_pixmap_t);
@@ -1338,7 +1332,7 @@ impl Source {
                 libc::free(err as *mut _);
             }
             if r.is_null() {
-                return;
+                return None;
             }
             let fds = xcb_dri3_buffers_from_pixmap_reply_fds(conn, r);
             let nfd = (*r).nfd as usize;
@@ -1352,25 +1346,29 @@ impl Source {
                 && (*r).height as u32 == self.size.height
                 && *fds >= 0;
 
-            if valid {
+            let frame = if valid {
                 let fd = *fds;
                 libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                 let pitch = *xcb_dri3_buffers_from_pixmap_strides(r);
                 let offset = *xcb_dri3_buffers_from_pixmap_offsets(r);
-                self.dma = Some(Arc::new(GpuFrame {
-                    fd,
-                    size: self.size,
+                Some(GpuFrame::new(
+                    std::fs::File::from_raw_fd(fd),
+                    self.size,
                     pitch,
                     offset,
-                    modifier: (*r).modifier,
-                    depth: (*r).depth,
-                }));
-            } else if !fds.is_null() {
-                for i in 0..nfd {
-                    libc::close(*fds.add(i));
+                    (*r).modifier,
+                    (*r).depth,
+                ))
+            } else {
+                if !fds.is_null() {
+                    for i in 0..nfd {
+                        libc::close(*fds.add(i));
+                    }
                 }
-            }
+                None
+            };
             libc::free(r as *mut _);
+            frame
         }
     }
 
@@ -1381,7 +1379,7 @@ impl Source {
         share: &mut Option<SharedFrame>,
     ) -> GrabResult {
         if self.display.is_null() {
-            return GrabResult::Unchanged;
+            return GrabResult::Idle;
         }
         unsafe {
             LAST_ERROR.store(0, Ordering::SeqCst);
@@ -1401,7 +1399,6 @@ impl Source {
             }
             if damaged && self.damage != 0 {
                 XDamageSubtract(self.display, self.damage, 0, 0);
-                XFlush(self.display);
             }
             if saw_destroyed && !self.nested {
                 // Re-verify via XGetWindowAttributes below
@@ -1409,7 +1406,7 @@ impl Source {
             }
             let changed = damaged || saw_configure || force || self.damage == 0 || !self.attr_valid;
             if !changed || self.win == 0 {
-                return GrabResult::Unchanged;
+                return GrabResult::Idle;
             }
 
             // Only perform synchronous XGetWindowAttributes / XTranslateCoordinates on attach,
@@ -1421,14 +1418,14 @@ impl Source {
                 if XGetWindowAttributes(self.display, self.win, &mut a) == 0 {
                     if self.headless {
                         self.detach();
-                        return GrabResult::Unchanged;
+                        return GrabResult::Idle;
                     }
                     return GrabResult::Closed("游戏窗口已关闭".into());
                 }
                 if a.map_state != IsViewable || a.width <= 0 || a.height <= 0 {
                     self.size = Size2D::new(0, 0);
                     self.attr_valid = false;
-                    return GrabResult::Unchanged;
+                    return GrabResult::Idle;
                 }
                 if a.depth != 24 && a.depth != 32 {
                     return GrabResult::Closed("仅支持 24 / 32 位真彩色窗口".into());
@@ -1460,44 +1457,33 @@ impl Source {
             }
 
             if new_size.is_empty() {
-                return GrabResult::Unchanged;
+                return GrabResult::Idle;
             }
 
-            // Re-name XComposite pixmap on initial attach, resize/configure, 250ms post-attach
-            // (Wine/DXVK replaces the initial blank white GDI pixmap when D3D/Vulkan initializes),
-            // and 1s housekeeping `force` (handles swapchain recreation without per-frame overhead).
-            let resized = self.size != new_size;
-            let post_attach_rebind = !self.rebound_after_attach
-                && self
-                    .attached_at
-                    .map(|t| t.elapsed() >= Duration::from_millis(250))
-                    .unwrap_or(false);
-            if post_attach_rebind {
-                self.rebound_after_attach = true;
-            }
-            let need_pixmap = (!self.nested || self.headless)
-                && (resized || saw_configure || force || post_attach_rebind || self.pix == 0);
-            if resized {
-                self.size = new_size;
-            }
-            if need_pixmap {
+            self.size = new_size;
+            // A Present flip can replace the backing pixmap without ConfigureNotify.
+            // A name pins one buffer, so re-name on each actual capture. Reusing that
+            // name through a triple-buffered swapchain only sees every third frame.
+            if (!self.nested || self.headless) && (self.pix != 0 || need_attr_query) {
                 if self.pix != 0 {
                     XFreePixmap(self.display, self.pix);
                 }
                 LAST_ERROR.store(0, Ordering::SeqCst);
                 self.pix = XCompositeNameWindowPixmap(self.display, self.win);
-                XSync(self.display, False);
-                if LAST_ERROR.load(Ordering::SeqCst) != 0 {
-                    self.pix = 0;
-                }
-                self.dma = None;
-                if self.dma_possible && self.pix != 0 && self.win_border == 0 {
-                    self.export_pixmap();
+                if need_attr_query {
+                    XSync(self.display, False);
+                    if LAST_ERROR.load(Ordering::SeqCst) != 0 {
+                        self.pix = 0;
+                    }
+                } else if self.dma_possible {
+                    // Flush Xlib before the XCB export. Its reply (or XShmGetImage
+                    // on CPU) provides the round trip, so no hot-path XSync.
+                    XFlush(self.display);
                 }
             }
 
-            if self.dma_possible {
-                if let Some(ref gpu) = self.dma {
+            if self.dma_possible && self.pix != 0 && self.win_border == 0 {
+                if let Some(gpu) = self.export_pixmap() {
                     if !self.logged_backend {
                         self.logged_backend = true;
                         eprintln!(
@@ -1505,9 +1491,8 @@ impl Source {
                             self.size.width, self.size.height
                         );
                     }
-                    *share = Some(Arc::clone(gpu));
                     frame.clear();
-                    return GrabResult::Updated;
+                    return Self::publish_dma(gpu, share, damaged || self.damage == 0);
                 }
             }
             *share = None;
@@ -1515,10 +1500,6 @@ impl Source {
             let drawable = if self.pix != 0 { self.pix } else { self.win };
             let ox = if self.pix != 0 { self.win_border } else { 0 };
             let oy = if self.pix != 0 { self.win_border } else { 0 };
-            let w = self.size.width as usize;
-            let h = self.size.height as usize;
-            let row_bytes = w * 4;
-            let total_bytes = row_bytes * h;
 
             // Fast MIT-SHM capture path (avoids 8-33 MiB/frame Unix socket copies)
             if self.shm_possible {
@@ -1562,22 +1543,14 @@ impl Source {
                                 self.size.width, self.size.height, self.dma_possible
                             );
                         }
-                        return Self::copy_ximage_to_frame(
-                            shm.img,
-                            self.size,
-                            w,
-                            h,
-                            row_bytes,
-                            total_bytes,
-                            damaged,
-                            frame,
-                        );
+                        return Self::copy_ximage_to_frame(shm.img, self.size, frame);
                     } else {
                         // Disable SHM if XShmGetImage rejected this drawable/visual
                         if let Some(old) = self.shm.take() {
                             old.destroy(self.display);
                         }
                         self.shm_possible = false;
+                        self.logged_backend = false;
                     }
                 }
             }
@@ -1604,37 +1577,43 @@ impl Source {
                     self.size.width, self.size.height
                 );
             }
-            let res = Self::copy_ximage_to_frame(
-                img,
-                self.size,
-                w,
-                h,
-                row_bytes,
-                total_bytes,
-                damaged,
-                frame,
-            );
+            let res = Self::copy_ximage_to_frame(img, self.size, frame);
             destroy_ximage(img);
             res
         }
     }
 
+    fn publish_dma(
+        gpu: GpuFrame,
+        share: &mut Option<SharedFrame>,
+        may_have_changed: bool,
+    ) -> GrabResult {
+        if share.as_ref().is_some_and(|prev| prev.same_storage(&gpu)) {
+            // Housekeeping can re-export an idle buffer. A real damage event
+            // still matters, even if the game writes into the same allocation.
+            if !may_have_changed {
+                return GrabResult::Unchanged;
+            }
+        } else {
+            *share = Some(Arc::new(gpu));
+        }
+        GrabResult::Updated
+    }
+
     unsafe fn copy_ximage_to_frame(
         img: *mut XImage,
         new_size: Size2D,
-        w: usize,
-        h: usize,
-        row_bytes: usize,
-        total_bytes: usize,
-        damaged: bool,
         frame: &mut CpuFrame,
     ) -> GrabResult {
+        let h = new_size.height as usize;
+        let row_bytes = new_size.width as usize * 4;
+        let total_bytes = row_bytes * h;
         if (*img).bits_per_pixel != 32 || (*img).byte_order != LSBFirst {
             return GrabResult::Closed("不支持此像素格式".into());
         }
         let bpl = (*img).bytes_per_line as usize;
         let data_ptr = (*img).data as *const u8;
-        if data_ptr.is_null() || bpl < row_bytes || w == 0 || h == 0 {
+        if data_ptr.is_null() || bpl < row_bytes || new_size.is_empty() {
             return GrabResult::Unchanged;
         }
 
@@ -1644,8 +1623,10 @@ impl Source {
 
         if bpl == row_bytes {
             let src_slice = std::slice::from_raw_parts(data_ptr, total_bytes);
-            // Skip expensive 8-33 MiB CPU memcmp when XDamage already notified us of a change!
-            if !damaged && same_dims && frame.bgra.as_slice() == src_slice {
+            // XDamage reports writes, including a game presenting the same VN image again.
+            // Equality usually exits early on motion and saves a copy, upload and the whole
+            // filter chain on duplicate frames.
+            if same_dims && frame.bgra.as_slice() == src_slice {
                 return GrabResult::Unchanged;
             }
             frame.width = new_size.width;
@@ -1656,7 +1637,7 @@ impl Source {
             frame.bgra.copy_from_slice(src_slice);
             GrabResult::Updated
         } else {
-            if !damaged && same_dims {
+            if same_dims {
                 let mut identical = true;
                 for y in 0..h {
                     let row = std::slice::from_raw_parts(data_ptr.add(y * bpl), row_bytes);
@@ -1912,4 +1893,127 @@ pub fn list_x11_windows() -> Result<Vec<WindowInfo>, String> {
         return Err(s.error.clone());
     }
     Ok(s.windows())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Source installs a process-wide Xlib error handler.
+    static X11_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    #[ignore = "requires an X server with XComposite and XDamage (run under xvfb-run)"]
+    fn damage_reads_current_pixmap_even_without_resize() {
+        use std::ffi::{c_int, c_uint, c_ulong};
+        extern "C" {
+            fn XCreateSimpleWindow(
+                d: *mut Display,
+                parent: Window,
+                x: c_int,
+                y: c_int,
+                w: c_uint,
+                h: c_uint,
+                border_width: c_uint,
+                border: c_ulong,
+                background: c_ulong,
+            ) -> Window;
+            fn XMapWindow(d: *mut Display, w: Window) -> c_int;
+            fn XClearWindow(d: *mut Display, w: Window) -> c_int;
+        }
+        let _guard = X11_TEST.lock().unwrap();
+        let mut source = Source::default();
+        assert!(source.open(None));
+        source.dma_possible = false;
+        let d = source.display;
+        let mut frame = CpuFrame::default();
+        let mut share = None;
+        unsafe {
+            let stale = XCreateSimpleWindow(d, source.root, 0, 0, 64, 64, 0, 0, 0xff0000);
+            let live = XCreateSimpleWindow(d, source.root, 64, 0, 64, 64, 0, 0, 0x00ff00);
+            XCompositeRedirectWindow(d, stale, CompositeRedirectAutomatic);
+            XMapWindow(d, stale);
+            XMapWindow(d, live);
+            assert!(source.attach(live) && source.damage != 0);
+            assert!(matches!(
+                source.grab(&mut frame, true, &mut share),
+                GrabResult::Updated
+            ));
+            assert_eq!(&frame.bgra[..3], &[0, 255, 0]);
+
+            // Simulate a page flip: the old named pixmap remains valid, but the
+            // current backing store has different pixels and the same dimensions.
+            XFreePixmap(d, source.pix);
+            source.pix = XCompositeNameWindowPixmap(d, stale);
+            XClearWindow(d, live);
+            XSync(d, False);
+            frame.clear();
+            assert!(matches!(
+                source.grab(&mut frame, false, &mut share),
+                GrabResult::Updated
+            ));
+            assert_eq!(&frame.bgra[..3], &[0, 255, 0]);
+        }
+    }
+
+    #[test]
+    fn dma_reexport_without_damage_reuses_the_import_but_new_storage_is_a_frame() {
+        let storage = tempfile::tempfile().unwrap();
+        let make_frame = |file| GpuFrame::new(file, Size2D::new(2, 2), 8, 0, 0, 24);
+        let original = Arc::new(make_frame(storage.try_clone().unwrap()));
+        let mut share = Some(Arc::clone(&original));
+        assert!(matches!(
+            Source::publish_dma(make_frame(storage.try_clone().unwrap()), &mut share, false),
+            GrabResult::Unchanged
+        ));
+        assert!(Arc::ptr_eq(&original, share.as_ref().unwrap()));
+        assert!(matches!(
+            Source::publish_dma(make_frame(storage), &mut share, true),
+            GrabResult::Updated
+        ));
+        let replacement = make_frame(tempfile::tempfile().unwrap());
+        assert!(matches!(
+            Source::publish_dma(replacement, &mut share, false),
+            GrabResult::Updated
+        ));
+        assert!(!Arc::ptr_eq(&original, share.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn damage_with_identical_pixels_does_not_start_another_filter_pass() {
+        for stride in [8, 12] {
+            let mut pixels = [0u8; 24];
+            let mut img: XImage = unsafe { std::mem::zeroed() };
+            img.bits_per_pixel = 32;
+            img.byte_order = LSBFirst;
+            img.bytes_per_line = stride;
+            img.data = pixels.as_mut_ptr().cast();
+            let mut frame = CpuFrame::default();
+            let mut grab =
+                || unsafe { Source::copy_ximage_to_frame(&mut img, Size2D::new(2, 2), &mut frame) };
+            assert!(matches!(grab(), GrabResult::Updated));
+            assert!(matches!(grab(), GrabResult::Unchanged));
+            pixels[stride as usize + 4] = 123;
+            assert!(matches!(grab(), GrabResult::Updated));
+            assert_eq!(frame.bgra[12], pixels[stride as usize + 4]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an X server with MIT-SHM (run under xvfb-run)"]
+    fn shm_image_keeps_its_segment_after_capture_moves() {
+        let _guard = X11_TEST.lock().unwrap();
+        let mut source = Source::default();
+        assert!(source.open(None) && source.shm_possible);
+        unsafe {
+            let display = source.display;
+            let screen = XDefaultScreen(display);
+            let visual = XDefaultVisual(display, screen);
+            let depth = XDefaultDepth(display, screen) as u32;
+            source.shm = ShmCapture::create(display, visual, 2, 2, depth);
+            let shm = source.shm.as_ref().unwrap();
+            // XShmCreateImage stores the segment pointer in obdata. shmseg is its first field.
+            assert!(std::ptr::eq((*shm.img).obdata.cast(), &shm.info.shmseg));
+        }
+    }
 }

@@ -79,6 +79,8 @@ interface SourceStageProps {
   targetSize: Size2D;
 
   steamId: string;
+  steamSizeOverride: string;
+  onSteamSizeOverrideChange: (size: string) => void;
   onSteamIdChange: (v: string) => void;
   onCopySteamOption: (text: string) => void;
 }
@@ -118,11 +120,12 @@ export function SourceStage({
   strength,
   targetSize,
   steamId,
+  steamSizeOverride,
+  onSteamSizeOverrideChange,
   onSteamIdChange,
   onCopySteamOption,
 }: SourceStageProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [steamSizeOverride, setSteamSizeOverride] = useState<string>("1920x1080");
 
   const baseLaunchOption = caps?.steam_launch_option ?? "sumi-steam %command%";
   const steamCommandLine = useMemo(() => {
@@ -569,7 +572,7 @@ export function SourceStage({
                         key={sz}
                         size="sm"
                         variant={steamSizeOverride === sz ? "default" : "outline"}
-                        onClick={() => setSteamSizeOverride(sz)}
+                        onClick={() => onSteamSizeOverrideChange(sz)}
                         className="h-6 px-2 font-mono-num text-[11px]"
                       >
                         {sz === "auto" ? `跟随配置 (${virtualSize})` : sz}

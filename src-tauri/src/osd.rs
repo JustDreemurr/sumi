@@ -22,7 +22,7 @@ pub struct PerfHudData<'a> {
     pub swap_fps: u32,
     pub one_pct_low_fps: u32,
     pub frametime_ms: f32,
-    pub render_ms: f32,
+    pub draw_ms: f32,
     pub backend: &'a str,
     pub stage_label: &'a str,
     pub src_w: u32,
@@ -44,7 +44,7 @@ impl OsdRenderer {
             [10, 12, 16, 218],
             [255, 255, 255, 42],
         );
-        // Pre-bake sparkline well & 16.6ms midpoint guide line
+        // Pre-bake the sparkline background.
         let gx: i32 = 14;
         let gy: i32 = 46;
         let gw: i32 = HUD_W as i32 - 28;
@@ -53,11 +53,6 @@ impl OsdRenderer {
             for x in gx..gx + gw {
                 blend_px(&mut hud_bg, HUD_W, HUD_H, x, y, 255, 255, 255, 10);
             }
-        }
-        let mid_y = gy + gh / 2;
-        for x in (gx..gx + gw).step_by(4) {
-            blend_px(&mut hud_bg, HUD_W, HUD_H, x, mid_y, 255, 255, 255, 28);
-            blend_px(&mut hud_bg, HUD_W, HUD_H, x + 1, mid_y, 255, 255, 255, 28);
         }
         Self {
             font: load_system_font(),
@@ -129,7 +124,7 @@ impl OsdRenderer {
         let mut rgba = self.hud_bg.clone();
 
         // Accent color based on active frametime / FPS stability
-        let accent: [u8; 3] = if data.render_fps == 0 {
+        let accent: [u8; 3] = if data.frametimes_ms.is_empty() {
             [148, 163, 184] // slate idle
         } else if data.frametime_ms <= 18.5 {
             [134, 239, 172] // emerald smooth
@@ -161,18 +156,21 @@ impl OsdRenderer {
             [156, 168, 184],
         );
 
-        // Row 1 Right: Active frame interval (or render cost) + 1% Low
+        // Row 1 Right: Frame interval and wall time spent drawing and swapping.
         let ms_str = if data.frametime_ms > 0.0 {
             format!("{:.1} ms", data.frametime_ms)
-        } else if data.render_ms > 0.0 {
-            format!("渲染 {:.1} ms", data.render_ms)
+        } else if data.render_fps > 0 {
+            "采样中".into()
         } else {
             "静止帧".into()
         };
-        let low_str = if data.render_ms > 0.0 {
-            format!("GPU {:.1}ms · 1% {:>2}", data.render_ms, data.one_pct_low_fps)
+        let low_str = if data.frametimes_ms.is_empty() {
+            "1% Low —".into()
         } else {
-            format!("1% {:>2}", data.one_pct_low_fps)
+            format!(
+                "绘制+提交 {:.1}ms · 1% Low {}",
+                data.draw_ms, data.one_pct_low_fps
+            )
         };
         let ms_w = measure_text(font, 13.5, &ms_str);
         draw_text(
@@ -199,14 +197,20 @@ impl OsdRenderer {
             [148, 163, 184],
         );
 
-        // Row 2: Frametime Sparkline Box (background & guide line pre-baked in hud_bg)
+        // Scale the 60 Hz guide with the data so frames slower than 35 ms stay visible.
         let gx: i32 = 14;
         let gy: i32 = 46;
         let gw: i32 = width as i32 - 28;
         let gh: i32 = 28;
 
         if !data.frametimes_ms.is_empty() {
-            let max_ms: f32 = 35.0;
+            let max_ms = data.frametimes_ms.iter().copied().fold(35.0, f32::max);
+            let plot_y = |ms: f32| gy + gh - 2 - (ms / max_ms * (gh - 4) as f32).round() as i32;
+            let guide = plot_y(1000.0 / 60.0);
+            for x in (gx..gx + gw).step_by(4) {
+                blend_px(&mut rgba, width, height, x, guide, 255, 255, 255, 28);
+                blend_px(&mut rgba, width, height, x + 1, guide, 255, 255, 255, 28);
+            }
             let count = data.frametimes_ms.len();
             let mut prev: Option<(i32, i32)> = None;
             for (i, &ms) in data.frametimes_ms.iter().enumerate() {
@@ -216,14 +220,15 @@ impl OsdRenderer {
                     1.0
                 };
                 let x = gx + (t * (gw - 1) as f32).round() as i32;
-                let norm = (ms / max_ms).clamp(0.0, 1.0);
-                let y = gy + gh - 2 - (norm * (gh - 4) as f32).round() as i32;
+                let y = plot_y(ms);
 
                 // Vertical soft gradient fill under curve
                 for fy in y..gy + gh {
                     let fade = 1.0 - (fy - y) as f32 / gh as f32;
                     let a = (fade * 58.0).round() as u8;
-                    blend_px(&mut rgba, width, height, x, fy, accent[0], accent[1], accent[2], a);
+                    blend_px(
+                        &mut rgba, width, height, x, fy, accent[0], accent[1], accent[2], a,
+                    );
                 }
                 if let Some((px, py)) = prev {
                     draw_line(&mut rgba, width, height, px, py, x, y, accent, 235);
@@ -251,7 +256,7 @@ impl OsdRenderer {
 
         // Row 4: Capture / Swap + Profile Name
         let sub_line = format!(
-            "采集 {}  提交 {}  ·  {}",
+            "采集 {}  总提交 {}  ·  {}",
             data.capture_fps, data.swap_fps, data.profile_name
         );
         draw_text(

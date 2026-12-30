@@ -82,12 +82,12 @@ pub struct Renderer {
     bytes: i64,
     limit: i32,
     raw_tex: glow::Texture,
+    cnn_sampler: glow::Sampler,
     pbos: [Option<glow::Buffer>; 2],
     pbo_idx: usize,
     pbo_bytes: usize,
     vao: glow::VertexArray,
-    imported_tex: Option<glow::Texture>,
-    bound: Option<SharedFrame>,
+    imports: Vec<(SharedFrame, glow::Texture)>,
     cpu_storage: Size2D,
     allocated: Size2D,
     dirty: bool,
@@ -98,7 +98,7 @@ pub struct Renderer {
     pub rendered: u64,
     pub chain: Vec<Step>,
     pub bypass_chain: bool,
-    pub strength: i32,
+    strength: i32,
     pub split: f32,
 
     osd: OsdRenderer,
@@ -109,6 +109,7 @@ pub struct Renderer {
 impl Renderer {
     pub unsafe fn new(gl: glow::Context) -> Result<Self, String> {
         let limit = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE);
+        gl.clear_color(0.018, 0.021, 0.032, 1.0);
         let vao = gl
             .create_vertex_array()
             .map_err(|e| format!("无法创建 VAO: {e}"))?;
@@ -136,6 +137,19 @@ impl Renderer {
             glow::TEXTURE_MAG_FILTER,
             glow::LINEAR as i32,
         );
+        // Same-size convolution taps are at texel centres. Sample them directly,
+        // leaving the source's linear filtering intact for upscaling and display.
+        let cnn_sampler = gl
+            .create_sampler()
+            .map_err(|e| format!("无法创建采样器: {e}"))?;
+        for (key, value) in [
+            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+            (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+        ] {
+            gl.sampler_parameter_i32(cnn_sampler, key, value as i32);
+        }
         let pbo0 = gl.create_buffer().ok();
         let pbo1 = gl.create_buffer().ok();
         let mrt_fbo = gl
@@ -157,12 +171,12 @@ impl Renderer {
             bytes: 0,
             limit,
             raw_tex,
+            cnn_sampler,
             pbos: [pbo0, pbo1],
             pbo_idx: 0,
             pbo_bytes: 0,
             vao,
-            imported_tex: None,
-            bound: None,
+            imports: Vec::new(),
             cpu_storage: Size2D::new(0, 0),
             allocated: Size2D::new(0, 0),
             dirty: true,
@@ -181,7 +195,42 @@ impl Renderer {
     }
 
     pub fn using_gpu_capture(&self, shared: &Option<SharedFrame>) -> bool {
-        self.imported_tex.is_some() && shared.is_some()
+        !self.imports.is_empty() && shared.is_some()
+    }
+
+    // Keep a small LRU for rotating swapchains. The last entry is the active
+    // texture. Each entry retains its DMA-BUF file for as long as it is imported.
+    unsafe fn dma_texture(&mut self, gpu: &SharedFrame) -> Option<glow::Texture> {
+        const MAX_IMPORTS: usize = 4;
+        if let Some((active, tex)) = self.imports.last() {
+            if Arc::ptr_eq(active, gpu) {
+                return Some(*tex);
+            }
+        }
+        self.dirty = true;
+        let tex = if let Some(i) = self
+            .imports
+            .iter()
+            .position(|(old, _)| old.same_storage(gpu))
+        {
+            self.imports.remove(i).1
+        } else {
+            self.gl.active_texture(glow::TEXTURE0);
+            let tex = gpu.import_texture(&self.gl)?;
+            if self.imports.len() == MAX_IMPORTS {
+                let (_frame, old) = self.imports.remove(0);
+                self.gl.delete_texture(old);
+            }
+            tex
+        };
+        self.imports.push((Arc::clone(gpu), tex));
+        Some(tex)
+    }
+
+    unsafe fn clear_imports(&mut self) {
+        for (_frame, tex) in self.imports.drain(..) {
+            self.gl.delete_texture(tex);
+        }
     }
 
     pub fn reset_chain(&mut self) {
@@ -191,6 +240,14 @@ impl Renderer {
 
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    pub fn set_strength(&mut self, strength: i32) {
+        // At zero strength we may have cached only the original, even on a static scene.
+        if self.strength == 0 && strength != 0 {
+            self.mark_dirty();
+        }
+        self.strength = strength;
     }
 
     pub fn set_toast_text(&mut self, text: Option<&str>) {
@@ -639,17 +696,13 @@ impl Renderer {
         if self.error.is_some() {
             return;
         }
-        self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        self.gl
-            .viewport(0, 0, canvas.width as i32, canvas.height as i32);
-        self.gl.clear_color(0.018, 0.021, 0.032, 1.0);
-        self.gl.clear(glow::COLOR_BUFFER_BIT);
-
         let src_size = shared
             .as_ref()
             .map(|g| g.size)
             .unwrap_or_else(|| frame.size());
         if src_size.is_empty() || canvas.is_empty() {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
             self.draw_osd(canvas, toast_alpha, show_hud, hud_corner);
             return;
         }
@@ -670,38 +723,26 @@ impl Renderer {
             self.reset_chain();
         }
 
-        // Handle DMA-BUF rebind
-        let same_shared = match (&self.bound, &*shared) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
+        let input_tex = if let Some(gpu) = shared.as_ref() {
+            let Some(tex) = self.dma_texture(gpu) else {
+                eprintln!("Sumi: DMA-BUF import unavailable, falling back to CPU capture");
+                *shared = None;
+                self.gpu_failed = true;
+                return;
+            };
+            tex
+        } else {
+            if !self.imports.is_empty() {
+                self.clear_imports();
+                self.dirty = true;
+            }
+            self.raw_tex
         };
-        if !same_shared {
-            if let Some(t) = self.imported_tex.take() {
-                self.gl.delete_texture(t);
-            }
-            self.bound = None;
-            if let Some(ref gpu) = *shared {
-                self.gl.active_texture(glow::TEXTURE0);
-                if let Some(t) = gpu.import_texture(&self.gl) {
-                    self.imported_tex = Some(t);
-                    self.bound = Some(Arc::clone(gpu));
-                } else {
-                    eprintln!("Sumi: DMA-BUF import unavailable, falling back to XGetImage");
-                    *shared = None;
-                    self.gpu_failed = true;
-                    return;
-                }
-            }
-            self.dirty = true;
-        }
-
-        let input_tex = self.imported_tex.unwrap_or(self.raw_tex);
 
         if self.dirty {
             self.gl.active_texture(glow::TEXTURE0);
             self.bind_image(input_tex);
-            if self.imported_tex.is_none() {
+            if shared.is_none() {
                 self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
                 if self.cpu_storage != self.allocated {
                     self.gl.tex_image_2d(
@@ -770,7 +811,7 @@ impl Renderer {
                 self.rebuild = false;
             }
 
-            let chain_snapshot = if self.bypass_chain {
+            let chain_snapshot = if self.bypass_chain || self.strength == 0 {
                 Vec::new()
             } else {
                 self.chain.clone()
@@ -807,7 +848,9 @@ impl Renderer {
                         if let Some(loc) = self.gl.get_uniform_location(p, "strength") {
                             self.gl.uniform_1_f32(Some(&loc), 1.0);
                         }
+                        self.gl.bind_sampler(0, Some(self.cnn_sampler));
                         self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                        self.gl.bind_sampler(0, None);
                         result = tex;
                     }
                 } else {
@@ -939,6 +982,11 @@ impl Renderer {
         self.bind_image(result_tex);
 
         let r = self.physical_area(canvas, src_size);
+        // The opaque display pass overwrites the viewport. Only letterboxing
+        // needs a clear, after the off-screen work is finished.
+        if r.width != canvas.width as i32 || r.height != canvas.height as i32 {
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+        }
         self.gl.viewport(
             r.x,
             canvas.height as i32 - r.y - r.height,
@@ -1095,9 +1143,7 @@ impl Renderer {
         }
         self.clear_buffers();
         self.gl.delete_framebuffer(self.mrt_fbo);
-        if let Some(t) = self.imported_tex.take() {
-            self.gl.delete_texture(t);
-        }
+        self.clear_imports();
         if let Some(t) = self.toast_tex.take() {
             self.gl.delete_texture(t.tex);
         }
@@ -1105,6 +1151,7 @@ impl Renderer {
             self.gl.delete_texture(t.tex);
         }
         self.gl.delete_vertex_array(self.vao);
+        self.gl.delete_sampler(self.cnn_sampler);
         self.gl.delete_texture(self.raw_tex);
         for pbo in &mut self.pbos {
             if let Some(b) = pbo.take() {

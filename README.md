@@ -28,6 +28,16 @@
 | `F9` | 手动切换「启动器直通」与「强制超分」模式 |
 | `F11 / F12` | 切换全屏 / 返回主界面 |
 
+## 如何看帧率
+
+主窗口和 F8 叠加层的大号 **FPS** 表示最近一秒内，映窗成功绘制并提交了多少个新采集帧。读数反映画面更新频率，游戏引擎内部帧率和显示器刷新率可能与它不同。静止画面可降至 0 FPS，变动后会自动恢复。
+
+- **采集** 统计采集端交给渲染器的新帧。SHM 和普通 CPU 采集会跳过像素完全相同的帧。DMA-BUF 通过 XDamage 通知和缓冲区更换判断更新，游戏反复提交的相同内容仍可能计入。无 XDamage 时，DMA-BUF 按采集轮询计数。
+- **总提交** 包括 HUD、提示动画和窗口调整等重绘，因此可能高于渲染 FPS。**绘制+提交** 是 CPU 侧从开始绘制到交换缓冲区返回的耗时，包含等待时间。
+- **帧时间** 和 **1% Low** 使用最近两秒的新帧间隔。1% Low 取最慢 1% 帧的平均间隔换算为 FPS。等待输入超过一秒会重置历史，绘制卡顿会保留。
+
+启动时设置 `SUMI_STATS=1` 可在终端每秒查看采集后端、分辨率、各项帧率和绘制提交耗时。设置 `SUMI_CPU_CAPTURE=1` 可关闭 DMA-BUF 做对照。
+
 ## 命令行用法
 
 ```sh
@@ -51,6 +61,9 @@ pnpm tauri dev
 
 # 运行 Rust 单元测试与 ABI / 滤镜图校验
 cargo test --manifest-path src-tauri/Cargo.toml
+
+# 在独立的 Xvfb 显示上同时验证 XComposite 缓冲区切换和 MIT-SHM 采集
+xvfb-run -a cargo test --manifest-path src-tauri/Cargo.toml -- --include-ignored
 
 # 构建发布版本（请勿直接使用裸 cargo build --release，否则缺少前端打包资源）
 pnpm tauri build --no-bundle

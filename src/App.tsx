@@ -85,6 +85,8 @@ export default function App() {
   const [protonRunners, setProtonRunners] = useState<string[]>([]);
 
   const [activeTab, setActiveTab] = useState<SourceTab>("window");
+  const [steamSizeChoice, setSteamSizeChoice] = useState("1920x1080");
+  const steamSizeOverride = activeTab === "steam" ? steamSizeChoice : "auto";
   const [command, setCommand] = useState("");
   const [imagePreview, setImagePreview] = useState<ImagePreviewData | null>(null);
 
@@ -223,8 +225,9 @@ export default function App() {
     if (activeTab === "image" && imagePreview) {
       return { width: imagePreview.width, height: imagePreview.height };
     }
-    if (activeTab === "virtual" && config) {
-      const parts = config.virtual_size.split("x").map(Number);
+    if ((activeTab === "virtual" || activeTab === "steam") && config) {
+      const resolution = steamSizeOverride === "auto" ? config.virtual_size : steamSizeOverride;
+      const parts = resolution.split("x").map(Number);
       if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) {
         return { width: parts[0], height: parts[1] };
       }
@@ -234,7 +237,7 @@ export default function App() {
       if (w) return { width: w.width, height: w.height };
     }
     return { width: 1280, height: 720 };
-  }, [activeTab, imagePreview, config, windows, selectedWindowId]);
+  }, [activeTab, imagePreview, config, steamSizeOverride, windows, selectedWindowId]);
 
   const handleBrowseGame = async () => {
     const path = await pickFile("选择游戏程序");
@@ -491,7 +494,7 @@ export default function App() {
                     <Badge variant="emerald" className="h-8 gap-2 px-3 font-mono-num">
                       <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
                       {viewerStats
-                        ? `${viewerStats.backend} · ${viewerStats.render_fps} FPS`
+                        ? `${viewerStats.backend} · 渲染 ${viewerStats.render_fps} FPS`
                         : "映窗运行中"}
                     </Badge>
                     <Button
@@ -597,6 +600,8 @@ export default function App() {
                   strength={config.amount}
                   targetSize={targetSize}
                   steamId={config.steam_id}
+                  steamSizeOverride={steamSizeOverride}
+                  onSteamSizeOverrideChange={setSteamSizeChoice}
                   onSteamIdChange={(v) => void persistConfig({ ...config, steam_id: v })}
                   onCopySteamOption={(opt) => {
                     void copyToClipboard(opt);

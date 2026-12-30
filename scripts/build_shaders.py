@@ -338,8 +338,26 @@ void main() {
                 body.append(f"  {mr.group(1)} = max({mr.group(2)}, vec4(0.0));")
                 continue
 
+        # Preserve inline ReLU when mapping ArtCNN's packed 2x2 image stores to MRTs.
+        stores = re.findall(
+            r"imageStore\(\s*out_image\s*,\s*output_base\s*\+\s*"
+            r"ivec2\(\s*([01])\s*,\s*([01])\s*\)\s*,\s*([^;]+)\);",
+            ptxt,
+        )
+        outputs = {}
+        for x, y, expr in stores:
+            slot = int(y) * 2 + int(x)
+            expr = re.sub(r"\s+", "", expr)
+            if expr == f"result{slot}":
+                outputs[slot] = expr
+            elif expr == f"max(result{slot},V4(0.0))":
+                outputs[slot] = f"max(result{slot}, vec4(0.0))"
+            else:
+                raise ValueError(f"{path} pass {idx}: unsupported imageStore value {expr}")
+        if len(stores) != len(out_slots) or set(outputs) != set(range(len(out_slots))):
+            raise ValueError(f"{path} pass {idx}: unexpected ArtCNN output layout")
         for oi in range(len(out_slots)):
-            body.append(f"  u_o{oi} = result{oi};")
+            body.append(f"  u_o{oi} = {outputs[oi]};")
         body.append("}")
         passes.append(PassSpec(inputs=in_slots, outputs=out_slots, size_mode="Input", glsl="\n".join(body) + "\n"))
 

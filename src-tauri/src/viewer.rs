@@ -5,7 +5,7 @@ use crate::gpu::SharedFrame;
 use crate::osd::PerfHudData;
 use crate::render::{HudCorner, Renderer};
 use crate::x11_ffi::{Window, XKeysymToKeycode};
-use std::collections::VecDeque;
+use frame_stats::{compute_frametime_stats, FrameStats};
 use glutin::config::{Api, ConfigTemplateBuilder};
 use glutin::context::{
     ContextApi, ContextAttributesBuilder, GlProfile, PossiblyCurrentContext, Version,
@@ -13,7 +13,7 @@ use glutin::context::{
 use glutin::display::GetGlDisplay;
 use glutin::prelude::*;
 use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
-use glutin_winit::DisplayBuilder;
+use glutin_winit::{ApiPreference, DisplayBuilder};
 use glow::HasContext;
 use raw_window_handle::HasWindowHandle;
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::window::{Fullscreen, Window as WinitWindow, WindowAttributes, WindowId};
+
+mod frame_stats;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -147,10 +149,11 @@ fn emit_ipc(enabled: bool, event: &ViewerEvent) {
 }
 
 struct GlState {
-    window: WinitWindow,
-    surface: Surface<WindowSurface>,
-    context: PossiblyCurrentContext,
     renderer: Renderer,
+    context: PossiblyCurrentContext,
+    surface: Surface<WindowSurface>,
+    // Fields drop in declaration order. The native window must outlive the GL surface.
+    window: WinitWindow,
 }
 
 struct ViewerApp {
@@ -187,16 +190,10 @@ struct ViewerApp {
     stats_at: Instant,
     hud_at: Instant,
     toast_redraw_at: Instant,
-    last_frame_at: Option<Instant>,
     last_active_at: Option<Instant>,
-    frame_intervals: VecDeque<(Instant, f32)>,
-    capture_times: VecDeque<Instant>,
-    render_times: VecDeque<Instant>,
-    swap_times: VecDeque<Instant>,
-    render_ms_ema: f32,
+    stats: FrameStats,
     empty_since: Option<Instant>,
     had_image: bool,
-    last_rendered_count: u64,
     trace: bool,
 
     toast_until: Option<Instant>,
@@ -261,7 +258,7 @@ impl ViewerApp {
         let start_in_launcher = spec.auto_skip_launcher && !virtual_target.is_empty();
 
         let now = Instant::now();
-        let period = Duration::from_nanos(1_000_000_000 / spec.fps.max(1) as u64);
+        let period = Duration::from_nanos(1_000_000_000u64.div_ceil(spec.fps.max(1) as u64));
         let selected = spec.selected.min(spec.profiles.len().saturating_sub(1));
         let show_hud = spec.show_fps_overlay;
         let hud_corner = HudCorner::from_str(&spec.fps_overlay_position);
@@ -295,16 +292,10 @@ impl ViewerApp {
             stats_at: now,
             hud_at: now,
             toast_redraw_at: now,
-            last_frame_at: None,
             last_active_at: None,
-            frame_intervals: VecDeque::with_capacity(128),
-            capture_times: VecDeque::with_capacity(256),
-            render_times: VecDeque::with_capacity(256),
-            swap_times: VecDeque::with_capacity(256),
-            render_ms_ema: 0.0,
+            stats: FrameStats::new(now),
             empty_since: None,
             had_image: false,
-            last_rendered_count: 0,
             trace: std::env::var_os("SUMI_STATS").is_some(),
             toast_until: None,
             toast_set_at: None,
@@ -415,7 +406,7 @@ impl ViewerApp {
                 ViewerCommand::SetStrength { strength } => {
                     self.strength = strength.clamp(0, 100);
                     if let Some(ref mut gl) = self.gl_state {
-                        gl.renderer.strength = self.strength;
+                        gl.renderer.set_strength(self.strength);
                         gl.window.request_redraw();
                     }
                     self.show_toast(format!("滤镜强度    {}%", self.strength));
@@ -449,29 +440,10 @@ impl ViewerApp {
         let dt = now.duration_since(self.stats_at).as_secs_f64();
         let hud_due = self.show_hud && now.duration_since(self.hud_at) >= Duration::from_millis(250);
         if dt >= 1.0 || hud_due {
-            let cutoff_1s = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
-            let cutoff_2s = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
-            while self.capture_times.front().map(|&t| t < cutoff_1s).unwrap_or(false) {
-                self.capture_times.pop_front();
-            }
-            while self.render_times.front().map(|&t| t < cutoff_1s).unwrap_or(false) {
-                self.render_times.pop_front();
-            }
-            while self.swap_times.front().map(|&t| t < cutoff_1s).unwrap_or(false) {
-                self.swap_times.pop_front();
-            }
-            while self
-                .frame_intervals
-                .front()
-                .map(|&(t, _)| t < cutoff_2s)
-                .unwrap_or(false)
-            {
-                self.frame_intervals.pop_front();
-            }
-
-            let cap_fps = self.capture_times.len() as u32;
-            let ren_fps = self.render_times.len() as u32;
-            let swp_fps = self.swap_times.len() as u32;
+            let sample = self.stats.sample(now);
+            let cap_fps = sample.capture_fps;
+            let ren_fps = sample.render_fps;
+            let swp_fps = sample.swap_fps;
 
             let src_sz = self.source_size();
             let (dst_sz, using_gpu) = if let Some(ref gl) = self.gl_state {
@@ -496,12 +468,12 @@ impl ViewerApp {
             if dt >= 1.0 {
                 if self.trace {
                     let line = format!(
-                        "{backend}  ·  {}×{} → {}×{}  ·  采集 {cap_fps}  渲染 {ren_fps}  提交 {swp_fps} FPS  (耗时 {:.1} ms)",
+                        "{backend}  ·  {}×{} → {}×{}  ·  采集 {cap_fps}  渲染 {ren_fps}  提交 {swp_fps} FPS  (绘制及交换 {:.1} ms)",
                         src_sz.width,
                         src_sz.height,
                         dst_sz.width,
                         dst_sz.height,
-                        self.render_ms_ema,
+                        sample.draw_ms,
                     );
                     eprintln!("Sumi: {line}");
                 }
@@ -522,21 +494,7 @@ impl ViewerApp {
             }
 
             if self.show_hud && (hud_due || dt >= 1.0) {
-                let samples: Vec<f32> = self.frame_intervals.iter().map(|&(_, ms)| ms).collect();
-                let (avg_ms, low_fps) = if ren_fps == 0 {
-                    (0.0, 0)
-                } else {
-                    compute_frametime_stats(&samples)
-                };
-                let active_render_ms = if self
-                    .last_active_at
-                    .map(|t| now.duration_since(t) < Duration::from_secs(3))
-                    .unwrap_or(false)
-                {
-                    self.render_ms_ema
-                } else {
-                    0.0
-                };
+                let (avg_ms, low_fps) = compute_frametime_stats(&sample.intervals);
                 let stage_label = if self.in_launcher_mode {
                     "启动器直通"
                 } else if self.compare {
@@ -555,7 +513,7 @@ impl ViewerApp {
                     swap_fps: swp_fps,
                     one_pct_low_fps: low_fps,
                     frametime_ms: avg_ms,
-                    render_ms: active_render_ms,
+                    draw_ms: sample.draw_ms,
                     backend,
                     stage_label,
                     src_w: src_sz.width,
@@ -563,7 +521,7 @@ impl ViewerApp {
                     dst_w: dst_sz.width,
                     dst_h: dst_sz.height,
                     profile_name,
-                    frametimes_ms: &samples,
+                    frametimes_ms: &sample.intervals,
                 };
                 if let Some(ref mut gl) = self.gl_state {
                     gl.renderer.set_perf_hud(Some(&hud_data));
@@ -640,7 +598,7 @@ impl ViewerApp {
         let mut stage_transition: Option<(WindowRole, u32, u32)> = None;
 
         if let Some(ref mut s) = self.src {
-            let mut force = now >= self.next_housekeeping;
+            let mut force = had_gpu_fail || now >= self.next_housekeeping;
             if force {
                 self.next_housekeeping = now + Duration::from_secs(1);
             }
@@ -709,19 +667,23 @@ impl ViewerApp {
             }
 
             if !exited_empty {
-                match s.grab(&mut self.frame, force, &mut self.shared) {
+                let result = s.grab(&mut self.frame, force, &mut self.shared);
+                // Limit actual reads (including duplicates), but keep polling for XDamage
+                // when no frame was available. Don't add a full period after rendering.
+                if matches!(result, GrabResult::Updated | GrabResult::Unchanged) {
+                    let candidate = self.next_due + self.period;
+                    self.next_due = if candidate > now {
+                        candidate
+                    } else {
+                        now + self.period
+                    };
+                }
+                match result {
                     GrabResult::Updated => {
                         let done_at = Instant::now();
-                        self.capture_times.push_back(done_at);
+                        self.stats.captured(done_at);
                         self.last_active_at = Some(done_at);
                         self.had_image = true;
-                        // Phase-locked cadence from tick start without half-period penalty
-                        let candidate = self.next_due + self.period;
-                        self.next_due = if candidate > now && candidate <= now + self.period * 2 {
-                            candidate
-                        } else {
-                            now + self.period
-                        };
                         if let Some(ref mut gl) = self.gl_state {
                             gl.renderer.mark_dirty();
                         }
@@ -730,7 +692,7 @@ impl ViewerApp {
                     GrabResult::Closed(reason) => {
                         close_reason = Some(reason);
                     }
-                    GrabResult::Unchanged => {}
+                    GrabResult::Unchanged | GrabResult::Idle => {}
                 }
             }
         }
@@ -845,7 +807,7 @@ impl ViewerApp {
                 let delta = if code == KeyCode::F4 { -5 } else { 5 };
                 self.strength = (self.strength + delta).clamp(0, 100);
                 if let Some(ref mut gl) = self.gl_state {
-                    gl.renderer.strength = self.strength;
+                    gl.renderer.set_strength(self.strength);
                     gl.window.request_redraw();
                 }
                 self.show_toast(format!("滤镜强度    {}%", self.strength));
@@ -973,6 +935,7 @@ impl ViewerApp {
             unsafe {
                 let _ = gl.context.make_current(&gl.surface);
                 gl.renderer.cleanup();
+                let _ = gl.context.make_not_current_in_place();
             }
         }
         self.src = None;
@@ -1077,7 +1040,12 @@ impl ApplicationHandler for ViewerApp {
         }
 
         let template = ConfigTemplateBuilder::new().with_api(Api::OPENGL);
-        let display_builder = DisplayBuilder::new().with_window_attributes(Some(attrs));
+        // DMA-BUF import requires a current EGL display. On X11 glutin otherwise
+        // picks GLX first and forces every frame through the CPU fallback.
+        let mut display_builder = DisplayBuilder::new().with_window_attributes(Some(attrs));
+        if self.src.as_ref().is_some_and(|source| source.dma_possible) {
+            display_builder = display_builder.with_preference(ApiPreference::PreferEgl);
+        }
         let built = display_builder.build(event_loop, template, |configs| {
             configs
                 .reduce(|accum, config| {
@@ -1201,7 +1169,7 @@ impl ApplicationHandler for ViewerApp {
         if let Some(p) = self.profiles.get(self.selected) {
             renderer.chain = p.steps.clone();
         }
-        renderer.strength = self.strength;
+        renderer.set_strength(self.strength);
         renderer.bypass_chain = self.in_launcher_mode;
         renderer.reset_chain();
 
@@ -1401,51 +1369,24 @@ impl ApplicationHandler for ViewerApp {
                             hud_corner,
                         );
                     }
-                    let paint_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                    let _ = gl.surface.swap_buffers(&gl.context);
-                    let done = Instant::now();
-                    self.swap_times.push_back(done);
-
-                    if gl.renderer.rendered != prev_rendered {
-                        self.render_times.push_back(done);
-                        self.last_active_at = Some(done);
-                        if self.render_ms_ema <= 0.01 {
-                            self.render_ms_ema = paint_ms;
-                        } else {
-                            self.render_ms_ema = self.render_ms_ema * 0.8 + paint_ms * 0.2;
-                        }
-                        if let Some(prev) = self.last_frame_at {
-                            let ms = done.duration_since(prev).as_secs_f32() * 1000.0;
-                            // Ignore static VN dialogue pauses (> 120 ms) when computing active frame cadence
-                            if ms > 0.3 && ms < 120.0 {
-                                if self.frame_intervals.len() >= 120 {
-                                    self.frame_intervals.pop_front();
-                                }
-                                self.frame_intervals.push_back((done, ms));
-                            }
-                        }
-                        self.last_frame_at = Some(done);
-                        self.last_rendered_count = gl.renderer.rendered;
+                    if gl.renderer.error.is_some() || gl.renderer.gpu_failed {
+                        return;
                     }
+                    if let Err(err) = gl.surface.swap_buffers(&gl.context) {
+                        let message = format!("无法提交渲染画面：{err}");
+                        eprintln!("Sumi: {message}");
+                        emit_ipc(self.spec.ipc, &ViewerEvent::Error { message });
+                        self.finish(event_loop);
+                        return;
+                    }
+                    let done = Instant::now();
+                    self.stats
+                        .swapped(done, gl.renderer.rendered != prev_rendered, done - t0);
                 }
             }
             _ => {}
         }
     }
-}
-
-fn compute_frametime_stats(samples: &[f32]) -> (f32, u32) {
-    if samples.is_empty() {
-        return (0.0, 0);
-    }
-    let sum: f32 = samples.iter().sum();
-    let avg = sum / samples.len() as f32;
-    let mut sorted = samples.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let p99_idx = ((sorted.len() as f32) * 0.99).floor() as usize;
-    let p99_ms = sorted[p99_idx.min(sorted.len() - 1)].max(0.1);
-    let one_pct_low = (1000.0 / p99_ms).round() as u32;
-    (avg, one_pct_low)
 }
 
 pub fn run_viewer(spec: ViewerLaunchSpec) -> Result<(), String> {
