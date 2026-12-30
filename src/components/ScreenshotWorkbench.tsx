@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
-import { FolderOpen, Image as ImageIcon, MoveHorizontal, ZoomIn, ZoomOut } from "lucide-react";
+import { Image as ImageIcon, MoveHorizontal, ZoomIn, ZoomOut } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -105,28 +105,24 @@ export function ScreenshotWorkbench({
 
   if (!preview) {
     return (
-      <motion.button
+      <button
         type="button"
         onClick={onBrowse}
-        whileHover={{ scale: 1.005 }}
-        whileTap={{ scale: 0.99 }}
-        className="group flex h-[238px] w-full flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border bg-[#0e131b]/80 p-6 text-center transition-colors hover:border-primary/45 cursor-pointer"
+        className="group flex h-[220px] w-full flex-col items-center justify-center gap-2.5 rounded-lg border border-dashed border-border bg-muted/30 p-6 text-center transition-colors hover:border-foreground/35 hover:bg-muted/50 cursor-pointer"
       >
-        <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-primary/28 bg-primary/10 text-primary transition-transform duration-300 group-hover:scale-105">
-          <ImageIcon className="h-6 w-6" />
+        <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-border bg-background text-foreground shadow-xs">
+          <ImageIcon className="h-5 w-5" />
         </div>
         <div>
-          <div className="text-sm font-medium text-foreground">
-            选择游戏截图以实时对比滤镜效果
-          </div>
-          <div className="mt-1 text-xs text-muted-foreground">
-            支持 PNG · JPG · WebP · BMP · 预览内即时运行 Anime4K / CAS / Lanczos WebGL2 管线
+          <div className="text-sm font-medium">选择游戏截图实时对比滤镜效果</div>
+          <div className="mt-0.5 text-xs text-muted-foreground">
+            支持 PNG · JPG · WebP · BMP · 界面内实时运行 WebGL2 着色器管线
           </div>
         </div>
-        <Badge variant="default" className="mt-1 rounded-lg px-3 py-1 text-xs">
+        <span className="mt-1 inline-flex h-7 items-center rounded-md border border-border bg-background px-3 text-xs font-medium shadow-xs">
           浏览本地图片
-        </Badge>
-      </motion.button>
+        </span>
+      </button>
     );
   }
 
@@ -134,38 +130,32 @@ export function ScreenshotWorkbench({
     <div className="flex flex-col gap-2.5">
       <div className="flex items-center justify-between gap-2 text-xs">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="truncate font-medium text-foreground" title={preview.path}>
+          <span className="truncate font-medium" title={preview.path}>
             {preview.path.split("/").pop()}
           </span>
-          <Badge variant="default" className="shrink-0 rounded-md px-1.5 py-0 font-mono-num">
+          <Badge variant="secondary" className="shrink-0 font-mono-num">
             {preview.width}×{preview.height}
           </Badge>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  const next = zoom === 1 ? 2 : zoom === 2 ? 3 : 1;
-                  setZoom(next);
-                  if (next === 1) setPan({ x: 0, y: 0 });
-                }}
-                className="h-7 px-2 font-mono-num text-[11px]"
-              >
-                {zoom > 1 ? <ZoomOut className="h-3 w-3" /> : <ZoomIn className="h-3 w-3" />}
-                {zoom}×
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>切换细节放大倍率（放大后可拖动画布）</TooltipContent>
-          </Tooltip>
-          <Button size="sm" variant="outline" onClick={onBrowse} className="h-7 px-2.5 text-[11.5px]">
-            <FolderOpen className="h-3 w-3 text-primary" />
-            更换
-          </Button>
-        </div>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                const next = zoom === 1 ? 2 : zoom === 2 ? 3 : 1;
+                setZoom(next);
+                if (next === 1) setPan({ x: 0, y: 0 });
+              }}
+              className="font-mono-num"
+            >
+              {zoom > 1 ? <ZoomOut className="h-3.5 w-3.5" /> : <ZoomIn className="h-3.5 w-3.5" />}
+              {zoom}×
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>切换细节放大倍率（放大后可拖动画布）</TooltipContent>
+        </Tooltip>
       </div>
 
       <div
@@ -199,7 +189,7 @@ export function ScreenshotWorkbench({
             panOrigin.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y };
           }
         }}
-        className="relative h-[206px] w-full overflow-hidden rounded-xl border border-border bg-[#0b0e13]"
+        className="relative h-[220px] w-full overflow-hidden rounded-lg border border-border bg-zinc-950"
       >
         {glError ? (
           <div className="flex h-full items-center justify-center text-xs text-destructive">
@@ -211,13 +201,13 @@ export function ScreenshotWorkbench({
 
         <Badge
           variant="secondary"
-          className="pointer-events-none absolute top-2.5 left-2.5 rounded-md bg-[#0b0f16]/80 backdrop-blur-md"
+          className="pointer-events-none absolute top-2.5 left-2.5 bg-zinc-900/85 text-zinc-200 backdrop-blur-sm"
         >
           原图
         </Badge>
         <Badge
           variant="default"
-          className="pointer-events-none absolute top-2.5 right-2.5 rounded-md bg-[#0b0f16]/80 backdrop-blur-md"
+          className="pointer-events-none absolute top-2.5 right-2.5 bg-zinc-100/95 text-zinc-950 backdrop-blur-sm"
         >
           滤镜 · {strength}%
         </Badge>
@@ -231,11 +221,11 @@ export function ScreenshotWorkbench({
           }}
           className="group absolute inset-y-0 z-10 w-6 -translate-x-1/2 cursor-ew-resize"
         >
-          <div className="mx-auto h-full w-[1.5px] bg-primary shadow-[0_0_12px_rgba(142,232,202,0.85)]" />
+          <div className="mx-auto h-full w-[1.5px] bg-white shadow-[0_0_8px_rgba(0,0,0,0.8)]" />
           <motion.div
             animate={{ scale: draggingSplit ? 1.15 : 1 }}
-            transition={{ type: "spring", stiffness: 500, damping: 28 }}
-            className="absolute top-1/2 left-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-primary/70 bg-[#101924]/92 text-[#b8fce5] shadow-[0_4px_16px_rgba(0,0,0,0.6)] backdrop-blur-md"
+            transition={{ type: "spring", stiffness: 520, damping: 28 }}
+            className="absolute top-1/2 left-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-zinc-300 bg-zinc-950 text-white shadow-lg"
           >
             <MoveHorizontal className="h-3.5 w-3.5" />
           </motion.div>

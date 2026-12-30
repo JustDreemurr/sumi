@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { motion, MotionConfig } from "framer-motion";
+import { MotionConfig } from "framer-motion";
+import { ArrowUpRight, SlidersHorizontal, Square } from "lucide-react";
 import { toast } from "sonner";
-import { BrandHeader } from "@/components/BrandHeader";
+import { AppSidebar } from "@/components/AppSidebar";
 import { ChainStudioModal } from "@/components/ChainStudioModal";
 import { ControlDock } from "@/components/ControlDock";
 import { PipelineRibbon } from "@/components/PipelineRibbon";
 import { SourceStage, type SourceTab } from "@/components/SourceStage";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
@@ -46,7 +49,15 @@ interface EditorState {
   targetSize: Size2D;
 }
 
+const TAB_TITLES: Record<SourceTab, { title: string; subtitle: string }> = {
+  window: { title: "已有窗口捕获", subtitle: "直接接管 X11 / XWayland 游戏窗口并实时超分" },
+  virtual: { title: "独立虚拟显示器", subtitle: "通过 Gamescope 或 Xvfb 隔离显示与输入" },
+  image: { title: "截图预览工作台", subtitle: "实时对比 Anime4K 与着色器链画质细节" },
+  steam: { title: "Steam 启动集成", subtitle: "配合 sumi-steam %command% 无缝接入 Proton 游戏" },
+};
+
 export default function App() {
+  const [darkMode, setDarkMode] = useState(true);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [caps, setCaps] = useState<SystemCapabilities | null>(null);
   const [windows, setWindows] = useState<WindowInfo[]>([]);
@@ -65,6 +76,10 @@ export default function App() {
   const [viewerStats, setViewerStats] = useState<ViewerStatsEvent | null>(null);
 
   const [editor, setEditor] = useState<EditorState | null>(null);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", darkMode);
+  }, [darkMode]);
 
   const persistConfig = useCallback(async (next: AppConfig) => {
     setConfig(next);
@@ -267,7 +282,7 @@ export default function App() {
       try {
         await resumeLiveViewer();
       } catch {
-        // ignore if viewer closed
+        // ignore
       }
     }
   };
@@ -320,9 +335,7 @@ export default function App() {
     try {
       let msg = "";
       if (activeTab === "window") {
-        if (!selectedWindowId) {
-          throw new Error("请先刷新并选择一个目标游戏窗口");
-        }
+        if (!selectedWindowId) throw new Error("请先刷新并选择一个目标游戏窗口");
         msg = await launchViewer({ tab: "window", window_id: selectedWindowId });
       } else if (activeTab === "virtual") {
         msg = await launchViewer({
@@ -332,9 +345,7 @@ export default function App() {
           use_gamescope: config.virtual_gpu,
         });
       } else if (activeTab === "image") {
-        if (!imagePreview) {
-          throw new Error("请先选择一张游戏截图");
-        }
+        if (!imagePreview) throw new Error("请先选择一张游戏截图");
         msg = await launchViewer({ tab: "image", path: imagePreview.path });
       } else {
         msg = await launchViewer({ tab: "steam", app_id: config.steam_id });
@@ -342,9 +353,7 @@ export default function App() {
         toast.info("Steam 启动请求已发送", { description: msg });
         return;
       }
-      if (msg && activeTab === "image") {
-        toast.success(msg);
-      }
+      if (msg && activeTab === "image") toast.success(msg);
     } catch (e) {
       setLaunching(false);
       toast.error("无法启动映窗", {
@@ -362,39 +371,94 @@ export default function App() {
 
   if (!config) {
     return (
-      <div className="sumi-backdrop flex h-full items-center justify-center">
-        <div className="flex items-center gap-3 text-sm text-primary">
-          <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-primary" />
-          正在加载 Sumi · 映窗…
-        </div>
+      <div className="flex h-full items-center justify-center bg-background text-sm text-muted-foreground">
+        正在加载 Sumi · 映窗…
       </div>
     );
   }
 
+  const headerMeta = TAB_TITLES[activeTab];
+
   return (
     <MotionConfig reducedMotion="user">
-      <TooltipProvider delayDuration={240}>
-        <div className="sumi-backdrop relative flex h-full flex-col overflow-hidden">
-          <div className="sumi-grain pointer-events-none absolute inset-0 opacity-35" />
+      <TooltipProvider delayDuration={200}>
+        <div className="flex h-full w-full overflow-hidden bg-background text-foreground">
+          {/* shadcn/ui Studio Sidebar */}
+          <AppSidebar
+            activeTab={activeTab}
+            onTabChange={setActiveTab}
+            windowCount={windows.length}
+            profiles={config.profiles}
+            selectedIndex={config.selected}
+            onSelectProfile={(idx) => void persistConfig({ ...config, selected: idx })}
+            onEditProfile={openEditor}
+            onImportProfiles={() => void handleImportProfiles()}
+            onExportProfile={() => void handleExportProfile()}
+            onDeleteProfile={() => void handleDeleteProfile()}
+            caps={caps}
+            darkMode={darkMode}
+            onToggleTheme={() => setDarkMode((d) => !d)}
+          />
 
-          <div className="relative z-10 flex h-full flex-col">
-            <BrandHeader
-              caps={caps}
-              viewerRunning={viewerRunning}
-              stats={viewerStats}
-              onStopViewer={() => void stopLiveViewer()}
-            />
+          {/* Main Workspace */}
+          <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+            {/* Top Command Bar */}
+            <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border bg-background/95 px-6 backdrop-blur-sm">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2.5">
+                  <h2 className="truncate text-sm font-semibold tracking-tight">
+                    {headerMeta.title}
+                  </h2>
+                  <Badge variant="secondary" className="hidden sm:inline-flex">
+                    {currentProfile.name}
+                  </Badge>
+                </div>
+                <p className="truncate text-[11.5px] text-muted-foreground">
+                  {headerMeta.subtitle}
+                </p>
+              </div>
 
-            <motion.main
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
-              className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5 lg:flex-row lg:overflow-hidden"
-            >
-              <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
+              <div className="flex shrink-0 items-center gap-2">
+                {viewerRunning ? (
+                  <>
+                    <Badge variant="emerald" className="h-8 gap-2 px-3 font-mono-num">
+                      <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
+                      {viewerStats
+                        ? `${viewerStats.backend} · ${viewerStats.render_fps} FPS`
+                        : "映窗运行中"}
+                    </Badge>
+                    <Button
+                      variant="destructive"
+                      onClick={() => void stopLiveViewer()}
+                    >
+                      <Square className="h-3.5 w-3.5" />
+                      停止映窗
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button variant="outline" onClick={() => openEditor("edit")}>
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                      编排滤镜链
+                    </Button>
+                    <Button
+                      variant="default"
+                      disabled={launching}
+                      onClick={() => void handleLaunch()}
+                    >
+                      {launching ? "启动中…" : launchLabel}
+                      <ArrowUpRight className="h-4 w-4" />
+                    </Button>
+                  </>
+                )}
+              </div>
+            </header>
+
+            {/* Scrollable Bento Content */}
+            <main className="flex-1 overflow-y-auto p-5">
+              <div className="mx-auto flex max-w-5xl flex-col gap-4">
                 <SourceStage
                   activeTab={activeTab}
-                  onTabChange={setActiveTab}
                   caps={caps}
                   windows={windows}
                   selectedWindowId={selectedWindowId}
@@ -422,36 +486,47 @@ export default function App() {
                   }}
                 />
 
-                <PipelineRibbon
-                  profile={currentProfile}
-                  inputSize={inputSize}
-                  targetSize={targetSize}
-                  onEditChain={() => openEditor("edit")}
-                />
-              </div>
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+                  <div className="lg:col-span-7">
+                    <PipelineRibbon
+                      profile={currentProfile}
+                      inputSize={inputSize}
+                      targetSize={targetSize}
+                      onEditChain={() => openEditor("edit")}
+                    />
+                  </div>
+                  <div className="lg:col-span-5">
+                    <ControlDock
+                      strength={config.amount}
+                      onStrengthChange={(v) => void persistConfig({ ...config, amount: v })}
+                      monitors={monitors}
+                      selectedMonitor={selectedMonitor}
+                      onSelectMonitor={setSelectedMonitor}
+                      fpsIndex={config.fps_index}
+                      onFpsIndexChange={(idx) => void persistConfig({ ...config, fps_index: idx })}
+                      fullscreen={config.full}
+                      onFullscreenChange={(v) => void persistConfig({ ...config, full: v })}
+                    />
+                  </div>
+                </div>
 
-              <ControlDock
-                profiles={config.profiles}
-                selectedIndex={config.selected}
-                onSelectProfile={(idx) => void persistConfig({ ...config, selected: idx })}
-                onEditProfile={openEditor}
-                onImportProfiles={() => void handleImportProfiles()}
-                onExportProfile={() => void handleExportProfile()}
-                onDeleteProfile={() => void handleDeleteProfile()}
-                strength={config.amount}
-                onStrengthChange={(v) => void persistConfig({ ...config, amount: v })}
-                monitors={monitors}
-                selectedMonitor={selectedMonitor}
-                onSelectMonitor={setSelectedMonitor}
-                fpsIndex={config.fps_index}
-                onFpsIndexChange={(idx) => void persistConfig({ ...config, fps_index: idx })}
-                fullscreen={config.full}
-                onFullscreenChange={(v) => void persistConfig({ ...config, full: v })}
-                launching={launching}
-                launchLabel={launchLabel}
-                onLaunch={() => void handleLaunch()}
-              />
-            </motion.main>
+                {/* Hotkey Reference Footer */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/20 px-4 py-2 text-[11px] text-muted-foreground">
+                  <span>映窗渲染热键</span>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Hotkey k="F1" label="帮助" />
+                    <Hotkey k="F2" label="分屏对比" />
+                    <Hotkey k="F3" label="切换方案" />
+                    <Hotkey k="F4/F5" label="强度" />
+                    <Hotkey k="F6" label="截图" />
+                    <Hotkey k="F7" label="实时编排" />
+                    <Hotkey k="F8" label="帧率" />
+                    <Hotkey k="F11" label="全屏" />
+                    <Hotkey k="F12" label="返回" />
+                  </div>
+                </div>
+              </div>
+            </main>
           </div>
 
           {editor && (
@@ -466,9 +541,20 @@ export default function App() {
             />
           )}
 
-          <Toaster />
+          <Toaster theme={darkMode ? "dark" : "light"} />
         </div>
       </TooltipProvider>
     </MotionConfig>
+  );
+}
+
+function Hotkey({ k, label }: { k: string; label: string }) {
+  return (
+    <span className="inline-flex items-center gap-1">
+      <kbd className="rounded border border-border bg-background px-1.5 py-[1px] font-mono-num text-[10px] text-foreground">
+        {k}
+      </kbd>
+      <span>{label}</span>
+    </span>
   );
 }
