@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { motion, MotionConfig } from "framer-motion";
-import { BrandHeader } from "./components/BrandHeader";
-import { ChainStudioModal } from "./components/ChainStudioModal";
-import { ControlDock } from "./components/ControlDock";
-import { PipelineRibbon } from "./components/PipelineRibbon";
-import { SourceStage, type SourceTab } from "./components/SourceStage";
-import { ToastViewport, type ToastItem } from "./components/ui/ToastViewport";
+import { toast } from "sonner";
+import { BrandHeader } from "@/components/BrandHeader";
+import { ChainStudioModal } from "@/components/ChainStudioModal";
+import { ControlDock } from "@/components/ControlDock";
+import { PipelineRibbon } from "@/components/PipelineRibbon";
+import { SourceStage, type SourceTab } from "@/components/SourceStage";
+import { Toaster } from "@/components/ui/sonner";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   applyLiveProfile,
   copyToClipboard,
@@ -23,7 +25,7 @@ import {
   stopLiveViewer,
   subscribeViewerEvents,
   updateConfig,
-} from "./lib/tauri";
+} from "@/lib/tauri";
 import type {
   AppConfig,
   ImagePreviewData,
@@ -33,7 +35,7 @@ import type {
   SystemCapabilities,
   ViewerStatsEvent,
   WindowInfo,
-} from "./types/sumi";
+} from "@/types/sumi";
 
 interface EditorState {
   open: boolean;
@@ -63,36 +65,16 @@ export default function App() {
   const [viewerStats, setViewerStats] = useState<ViewerStatsEvent | null>(null);
 
   const [editor, setEditor] = useState<EditorState | null>(null);
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const toastId = useRef(1);
 
-  const pushToast = useCallback(
-    (kind: ToastItem["kind"], title: string, detail?: string) => {
-      const id = toastId.current++;
-      setToasts((prev) => [...prev.slice(-3), { id, kind, title, detail }]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 4200);
-    },
-    []
-  );
-
-  const dismissToast = useCallback((id: number) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+  const persistConfig = useCallback(async (next: AppConfig) => {
+    setConfig(next);
+    try {
+      const saved = await updateConfig(next);
+      setConfig(saved);
+    } catch (e) {
+      toast.error("保存配置失败", { description: String(e) });
+    }
   }, []);
-
-  const persistConfig = useCallback(
-    async (next: AppConfig) => {
-      setConfig(next);
-      try {
-        const saved = await updateConfig(next);
-        setConfig(saved);
-      } catch (e) {
-        pushToast("error", "保存配置失败", String(e));
-      }
-    },
-    [pushToast]
-  );
 
   const refreshWindows = useCallback(async () => {
     setRefreshingWindows(true);
@@ -112,7 +94,6 @@ export default function App() {
     }
   }, []);
 
-  // Boot initialization
   useEffect(() => {
     let active = true;
     (async () => {
@@ -129,8 +110,7 @@ export default function App() {
 
       if (sysCaps.initial_steam_id) {
         setActiveTab("steam");
-        const nextCfg = { ...cfg, steam_id: sysCaps.initial_steam_id };
-        setConfig(nextCfg);
+        setConfig({ ...cfg, steam_id: sysCaps.initial_steam_id });
       } else if (wins.length === 0) {
         setActiveTab("virtual");
       }
@@ -140,7 +120,6 @@ export default function App() {
     };
   }, [refreshWindows]);
 
-  // Subscribe to native OpenGL Viewer events
   useEffect(() => {
     let unlisteners: (() => void)[] = [];
     subscribeViewerEvents({
@@ -158,12 +137,10 @@ export default function App() {
           targetSize: ev.viewport_size,
         });
       },
-      onStats: (ev) => {
-        setViewerStats(ev);
-      },
+      onStats: (ev) => setViewerStats(ev),
       onError: (msg) => {
         setLaunching(false);
-        pushToast("warning", "映窗提示", msg);
+        toast.warning("映窗提示", { description: msg });
       },
       onClosed: async () => {
         const fresh = await getConfig();
@@ -183,7 +160,7 @@ export default function App() {
     return () => {
       for (const u of unlisteners) u();
     };
-  }, [pushToast, refreshWindows]);
+  }, [refreshWindows]);
 
   const currentProfile = useMemo<Profile>(() => {
     if (!config || config.profiles.length === 0) {
@@ -217,9 +194,7 @@ export default function App() {
 
   const handleBrowseGame = async () => {
     const path = await pickFile("选择游戏程序");
-    if (path) {
-      setCommand(`"${path}"`);
-    }
+    if (path) setCommand(`"${path}"`);
   };
 
   const handleBrowseImage = async () => {
@@ -230,9 +205,11 @@ export default function App() {
     try {
       const data = await readImagePreview(path);
       setImagePreview(data);
-      pushToast("info", "已载入实时预览", `${data.width}×${data.height} · 可拖动中线对比原图与滤镜`);
+      toast.info("已载入实时预览", {
+        description: `${data.width}×${data.height} · 可拖动中线对比原图与滤镜`,
+      });
     } catch (e) {
-      pushToast("error", "无法读取截图", String(e));
+      toast.error("无法读取截图", { description: String(e) });
     }
   };
 
@@ -263,9 +240,9 @@ export default function App() {
         nextProfiles[editor.profileIndex] = updated;
         setConfig({ ...config, profiles: nextProfiles, selected: editor.profileIndex });
         setEditor(null);
-        pushToast("success", "滤镜链已热更新", updated.name);
+        toast.success("滤镜链已热更新", { description: updated.name });
       } catch (e) {
-        pushToast("error", "热更新失败", String(e));
+        toast.error("热更新失败", { description: String(e) });
       }
       return;
     }
@@ -280,7 +257,7 @@ export default function App() {
     }
     setEditor(null);
     await persistConfig({ ...config, profiles: nextProfiles, selected: nextSelected });
-    pushToast("success", "方案已保存", updated.name);
+    toast.success("方案已保存", { description: updated.name });
   };
 
   const handleEditorCancel = async () => {
@@ -302,16 +279,15 @@ export default function App() {
       const res = await importProfilesFromFile(path);
       setConfig(res.config);
       if (res.errors.length > 0) {
-        pushToast(
-          res.added > 0 ? "warning" : "error",
-          `已导入 ${res.added} 套方案`,
-          `已跳过：\n${res.errors.slice(0, 4).join("\n")}`
-        );
+        const fn = res.added > 0 ? toast.warning : toast.error;
+        fn(`已导入 ${res.added} 套方案`, {
+          description: `已跳过：\n${res.errors.slice(0, 4).join("\n")}`,
+        });
       } else {
-        pushToast("success", `成功导入 ${res.added} 套缩放方案`);
+        toast.success(`成功导入 ${res.added} 套缩放方案`);
       }
     } catch (e) {
-      pushToast("error", "导入失败", String(e));
+      toast.error("导入失败", { description: String(e) });
     }
   };
 
@@ -323,9 +299,9 @@ export default function App() {
     if (!path) return;
     try {
       await exportProfileToFile(config.selected, path);
-      pushToast("success", "方案已导出", path);
+      toast.success("方案已导出", { description: path });
     } catch (e) {
-      pushToast("error", "导出失败", String(e));
+      toast.error("导出失败", { description: String(e) });
     }
   };
 
@@ -335,7 +311,7 @@ export default function App() {
     const nextProfiles = config.profiles.filter((_, idx) => idx !== config.selected);
     const nextSelected = Math.min(config.selected, Math.max(0, nextProfiles.length - 1));
     await persistConfig({ ...config, profiles: nextProfiles, selected: nextSelected });
-    pushToast("info", "已删除方案", removed);
+    toast.info("已删除方案", { description: removed });
   };
 
   const handleLaunch = async () => {
@@ -363,15 +339,17 @@ export default function App() {
       } else {
         msg = await launchViewer({ tab: "steam", app_id: config.steam_id });
         setLaunching(false);
-        pushToast("info", "Steam 启动请求已发送", msg);
+        toast.info("Steam 启动请求已发送", { description: msg });
         return;
       }
       if (msg && activeTab === "image") {
-        pushToast("success", msg);
+        toast.success(msg);
       }
     } catch (e) {
       setLaunching(false);
-      pushToast("error", "无法启动映窗", e instanceof Error ? e.message : String(e));
+      toast.error("无法启动映窗", {
+        description: e instanceof Error ? e.message : String(e),
+      });
     }
   };
 
@@ -385,8 +363,8 @@ export default function App() {
   if (!config) {
     return (
       <div className="sumi-backdrop flex h-full items-center justify-center">
-        <div className="flex items-center gap-3 text-sm text-[#8ee8ca]">
-          <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[#8ee8ca]" />
+        <div className="flex items-center gap-3 text-sm text-primary">
+          <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-primary" />
           正在加载 Sumi · 映窗…
         </div>
       </div>
@@ -395,104 +373,102 @@ export default function App() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="sumi-backdrop relative flex h-full flex-col overflow-hidden">
-        {/* Fine tactile grain layer */}
-        <div className="sumi-grain pointer-events-none absolute inset-0 opacity-35" />
+      <TooltipProvider delayDuration={240}>
+        <div className="sumi-backdrop relative flex h-full flex-col overflow-hidden">
+          <div className="sumi-grain pointer-events-none absolute inset-0 opacity-35" />
 
-        <div className="relative z-10 flex h-full flex-col">
-          <BrandHeader
-            caps={caps}
-            viewerRunning={viewerRunning}
-            stats={viewerStats}
-            onStopViewer={() => void stopLiveViewer()}
-          />
-
-          <motion.main
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.32, ease: [0.22, 1, 0.36, 1] }}
-            className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5 lg:flex-row lg:overflow-hidden"
-          >
-            {/* Left Workspace Column */}
-            <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
-              <SourceStage
-                activeTab={activeTab}
-                onTabChange={setActiveTab}
-                caps={caps}
-                windows={windows}
-                selectedWindowId={selectedWindowId}
-                onSelectWindow={setSelectedWindowId}
-                onRefreshWindows={() => void refreshWindows()}
-                refreshingWindows={refreshingWindows}
-                command={command}
-                onCommandChange={setCommand}
-                onBrowseGame={() => void handleBrowseGame()}
-                virtualSize={config.virtual_size}
-                onVirtualSizeChange={(v) => void persistConfig({ ...config, virtual_size: v })}
-                virtualGpu={config.virtual_gpu}
-                onVirtualGpuChange={(v) => void persistConfig({ ...config, virtual_gpu: v })}
-                imagePreview={imagePreview}
-                onBrowseImage={() => void handleBrowseImage()}
-                activeSteps={currentProfile.steps}
-                strength={config.amount}
-                targetSize={targetSize}
-                steamId={config.steam_id}
-                onSteamIdChange={(v) => void persistConfig({ ...config, steam_id: v })}
-                onCopySteamOption={() => {
-                  const opt = caps?.steam_launch_option ?? "sumi-steam %command%";
-                  void copyToClipboard(opt);
-                  pushToast("success", "已复制 Steam 启动项", opt);
-                }}
-              />
-
-              <PipelineRibbon
-                profile={currentProfile}
-                inputSize={inputSize}
-                targetSize={targetSize}
-                onEditChain={() => openEditor("edit")}
-              />
-            </div>
-
-            {/* Right Control Dock */}
-            <ControlDock
-              profiles={config.profiles}
-              selectedIndex={config.selected}
-              onSelectProfile={(idx) => void persistConfig({ ...config, selected: idx })}
-              onEditProfile={openEditor}
-              onImportProfiles={() => void handleImportProfiles()}
-              onExportProfile={() => void handleExportProfile()}
-              onDeleteProfile={() => void handleDeleteProfile()}
-              strength={config.amount}
-              onStrengthChange={(v) => void persistConfig({ ...config, amount: v })}
-              monitors={monitors}
-              selectedMonitor={selectedMonitor}
-              onSelectMonitor={setSelectedMonitor}
-              fpsIndex={config.fps_index}
-              onFpsIndexChange={(idx) => void persistConfig({ ...config, fps_index: idx })}
-              fullscreen={config.full}
-              onFullscreenChange={(v) => void persistConfig({ ...config, full: v })}
-              launching={launching}
-              launchLabel={launchLabel}
-              onLaunch={() => void handleLaunch()}
+          <div className="relative z-10 flex h-full flex-col">
+            <BrandHeader
+              caps={caps}
+              viewerRunning={viewerRunning}
+              stats={viewerStats}
+              onStopViewer={() => void stopLiveViewer()}
             />
-          </motion.main>
+
+            <motion.main
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
+              className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5 lg:flex-row lg:overflow-hidden"
+            >
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
+                <SourceStage
+                  activeTab={activeTab}
+                  onTabChange={setActiveTab}
+                  caps={caps}
+                  windows={windows}
+                  selectedWindowId={selectedWindowId}
+                  onSelectWindow={setSelectedWindowId}
+                  onRefreshWindows={() => void refreshWindows()}
+                  refreshingWindows={refreshingWindows}
+                  command={command}
+                  onCommandChange={setCommand}
+                  onBrowseGame={() => void handleBrowseGame()}
+                  virtualSize={config.virtual_size}
+                  onVirtualSizeChange={(v) => void persistConfig({ ...config, virtual_size: v })}
+                  virtualGpu={config.virtual_gpu}
+                  onVirtualGpuChange={(v) => void persistConfig({ ...config, virtual_gpu: v })}
+                  imagePreview={imagePreview}
+                  onBrowseImage={() => void handleBrowseImage()}
+                  activeSteps={currentProfile.steps}
+                  strength={config.amount}
+                  targetSize={targetSize}
+                  steamId={config.steam_id}
+                  onSteamIdChange={(v) => void persistConfig({ ...config, steam_id: v })}
+                  onCopySteamOption={() => {
+                    const opt = caps?.steam_launch_option ?? "sumi-steam %command%";
+                    void copyToClipboard(opt);
+                    toast.success("已复制 Steam 启动项", { description: opt });
+                  }}
+                />
+
+                <PipelineRibbon
+                  profile={currentProfile}
+                  inputSize={inputSize}
+                  targetSize={targetSize}
+                  onEditChain={() => openEditor("edit")}
+                />
+              </div>
+
+              <ControlDock
+                profiles={config.profiles}
+                selectedIndex={config.selected}
+                onSelectProfile={(idx) => void persistConfig({ ...config, selected: idx })}
+                onEditProfile={openEditor}
+                onImportProfiles={() => void handleImportProfiles()}
+                onExportProfile={() => void handleExportProfile()}
+                onDeleteProfile={() => void handleDeleteProfile()}
+                strength={config.amount}
+                onStrengthChange={(v) => void persistConfig({ ...config, amount: v })}
+                monitors={monitors}
+                selectedMonitor={selectedMonitor}
+                onSelectMonitor={setSelectedMonitor}
+                fpsIndex={config.fps_index}
+                onFpsIndexChange={(idx) => void persistConfig({ ...config, fps_index: idx })}
+                fullscreen={config.full}
+                onFullscreenChange={(v) => void persistConfig({ ...config, full: v })}
+                launching={launching}
+                launchLabel={launchLabel}
+                onLaunch={() => void handleLaunch()}
+              />
+            </motion.main>
+          </div>
+
+          {editor && (
+            <ChainStudioModal
+              open={editor.open}
+              initialProfile={editor.profile}
+              inputSize={editor.inputSize}
+              targetSize={editor.targetSize}
+              liveMode={editor.mode === "live"}
+              onCancel={() => void handleEditorCancel()}
+              onSave={(p) => void handleEditorSave(p)}
+            />
+          )}
+
+          <Toaster />
         </div>
-
-        {/* Chain Editor Modal */}
-        {editor && (
-          <ChainStudioModal
-            open={editor.open}
-            initialProfile={editor.profile}
-            inputSize={editor.inputSize}
-            targetSize={editor.targetSize}
-            liveMode={editor.mode === "live"}
-            onCancel={() => void handleEditorCancel()}
-            onSave={(p) => void handleEditorSave(p)}
-          />
-        )}
-
-        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
-      </div>
+      </TooltipProvider>
     </MotionConfig>
   );
 }

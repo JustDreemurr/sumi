@@ -1,42 +1,92 @@
 @import "tailwindcss";
+@import "tw-animate-css";
 
-:root {
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+:root,
+.dark {
   color-scheme: dark;
-  --ink-canvas: #0b0e13;
-  --ink-surface: #121720;
-  --ink-elevated: #171e29;
-  --ink-card: rgba(22, 29, 40, 0.78);
-  --ink-border: rgba(166, 206, 198, 0.11);
-  --ink-border-strong: rgba(142, 232, 202, 0.32);
-  --celadon: #8ee8ca;
-  --celadon-strong: #b7fce3;
-  --celadon-deep: #50ba99;
-  --text-primary: #eaf2f7;
-  --text-secondary: #9aa9bc;
-  --text-muted: #6c7c91;
+  --radius: 0.75rem;
+
+  /* Sumi Obsidian Ink & Celadon Jade semantic palette */
+  --background: oklch(0.145 0.014 252);
+  --foreground: oklch(0.945 0.012 225);
+
+  --card: oklch(0.185 0.018 248 / 0.84);
+  --card-foreground: oklch(0.945 0.012 225);
+
+  --popover: oklch(0.175 0.019 248);
+  --popover-foreground: oklch(0.945 0.012 225);
+
+  --primary: oklch(0.865 0.095 168);
+  --primary-foreground: oklch(0.185 0.032 172);
+
+  --secondary: oklch(0.235 0.02 248);
+  --secondary-foreground: oklch(0.91 0.015 225);
+
+  --muted: oklch(0.21 0.016 248);
+  --muted-foreground: oklch(0.68 0.022 238);
+
+  --accent: oklch(0.27 0.038 182);
+  --accent-foreground: oklch(0.93 0.055 168);
+
+  --destructive: oklch(0.68 0.16 14);
+  --destructive-foreground: oklch(0.97 0.01 15);
+
+  --border: oklch(0.82 0.03 195 / 0.12);
+  --input: oklch(0.82 0.03 195 / 0.14);
+  --ring: oklch(0.865 0.095 168 / 0.55);
 }
 
-* {
-  box-sizing: border-box;
-}
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
 
-html,
-body,
-#root {
-  height: 100%;
-  margin: 0;
-  background-color: var(--ink-canvas);
-  color: var(--text-primary);
-  font-family:
-    "Inter",
-    "Noto Sans SC",
-    "PingFang SC",
-    "Source Han Sans SC",
-    system-ui,
-    -apple-system,
-    sans-serif;
-  overflow: hidden;
-  user-select: none;
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family:
+      "Inter",
+      "Noto Sans SC",
+      "PingFang SC",
+      "Source Han Sans SC",
+      system-ui,
+      -apple-system,
+      sans-serif;
+    overflow: hidden;
+    user-select: none;
+  }
 }
 
 .font-mono-num {
@@ -44,35 +94,30 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-/* Subtle ink-wash atmospheric backdrop */
 .sumi-backdrop {
   background:
-    radial-gradient(60% 55% at 14% 0%, rgba(92, 212, 176, 0.10) 0%, transparent 65%),
-    radial-gradient(48% 50% at 92% 10%, rgba(105, 168, 240, 0.08) 0%, transparent 60%),
-    radial-gradient(50% 45% at 52% 105%, rgba(80, 186, 153, 0.07) 0%, transparent 70%),
-    #0b0e13;
+    radial-gradient(62% 55% at 12% 0%, oklch(0.76 0.11 168 / 0.11) 0%, transparent 65%),
+    radial-gradient(48% 50% at 92% 8%, oklch(0.72 0.1 245 / 0.09) 0%, transparent 60%),
+    radial-gradient(50% 45% at 50% 106%, oklch(0.72 0.1 172 / 0.07) 0%, transparent 70%),
+    var(--background);
 }
 
-/* Fine studio grain overlay */
 .sumi-grain {
-  background-image: radial-gradient(rgba(255, 255, 255, 0.04) 0.5px, transparent 0.5px);
+  background-image: radial-gradient(rgba(255, 255, 255, 0.038) 0.5px, transparent 0.5px);
   background-size: 3px 3px;
 }
 
-/* Glass card surface */
-.sumi-glass {
+.sumi-surface {
   background: linear-gradient(
     180deg,
-    rgba(25, 33, 45, 0.82) 0%,
-    rgba(17, 22, 31, 0.88) 100%
+    oklch(0.205 0.02 248 / 0.84) 0%,
+    oklch(0.165 0.017 248 / 0.90) 100%
   );
-  border: 1px solid var(--ink-border);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.04),
-    0 12px 32px -12px rgba(0, 0, 0, 0.55);
+    inset 0 1px 0 rgba(255, 255, 255, 0.045),
+    0 14px 34px -14px rgba(0, 0, 0, 0.58);
 }
 
-/* Subtle scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -83,18 +128,12 @@ body,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(154, 176, 196, 0.22);
+  background: oklch(0.68 0.025 235 / 0.24);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(142, 232, 202, 0.42);
-}
-
-/* Accessible celadon focus ring */
-:focus-visible {
-  outline: 2px solid rgba(142, 232, 202, 0.75);
-  outline-offset: 2px;
+  background: oklch(0.865 0.095 168 / 0.45);
 }
 
 @keyframes sheen-slide {
@@ -111,12 +150,7 @@ body,
   position: absolute;
   inset: 0;
   width: 45%;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    rgba(255, 255, 255, 0.32),
-    transparent
-  );
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.34), transparent);
   transform: translateX(-140%) skewX(-18deg);
   pointer-events: none;
 }

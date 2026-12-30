@@ -1,13 +1,16 @@
 import { motion } from "framer-motion";
-import { SlidersHorizontal, AlertTriangle, Layers } from "lucide-react";
+import { AlertTriangle, Layers, SlidersHorizontal } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   EFFECT_META,
   estimateChainLocal,
   getParamVal,
   type Profile,
   type Size2D,
-} from "../types/sumi";
-import { Button } from "./ui/Button";
+} from "@/types/sumi";
 
 interface PipelineRibbonProps {
   profile: Profile;
@@ -27,41 +30,39 @@ export function PipelineRibbon({
   const finalSize = est.sizes[est.sizes.length - 1] ?? inputSize;
 
   return (
-    <div className="sumi-glass rounded-2xl p-4">
+    <Card className="p-4">
       <div className="mb-3 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <Layers className="h-4 w-4 shrink-0 text-[#8ee8ca]" />
-          <span className="truncate text-[13px] font-medium text-[#e4eef6]">
-            滤镜流水线
-          </span>
-          <span className="rounded-md bg-white/[0.05] px-1.5 py-0.5 font-mono-num text-[11px] text-[#90a4ba]">
+        <div className="flex min-w-0 items-center gap-2">
+          <Layers className="h-4 w-4 shrink-0 text-primary" />
+          <span className="truncate text-[13px] font-medium text-foreground">滤镜流水线</span>
+          <Badge variant="secondary" className="rounded-md px-1.5 py-0 font-mono-num">
             {activeSteps.length} 步
-          </span>
-          <span
-            className={`rounded-md px-1.5 py-0.5 font-mono-num text-[11px] ${
-              est.overflow
-                ? "bg-[#f07d87]/15 text-[#f7a6ad]"
-                : est.vramMb > 420
-                  ? "bg-[#f3c16c]/15 text-[#f3c16c]"
-                  : "bg-[#8ee8ca]/10 text-[#9cecd1]"
-            }`}
-          >
-            {est.overflow ? "尺寸超限" : `≈ ${Math.round(est.vramMb)} MiB`}
-          </span>
+          </Badge>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Badge
+                variant={
+                  est.overflow ? "destructive" : est.vramMb > 420 ? "warning" : "default"
+                }
+                className="rounded-md px-1.5 py-0 font-mono-num"
+              >
+                {est.overflow ? "尺寸超限" : `≈ ${Math.round(est.vramMb)} MiB`}
+              </Badge>
+            </TooltipTrigger>
+            <TooltipContent>中间帧缓冲纹理池估算（上限 768 MiB）</TooltipContent>
+          </Tooltip>
         </div>
 
-        <Button size="sm" variant="secondary" onClick={onEditChain}>
-          <SlidersHorizontal className="h-3.5 w-3.5 text-[#8ee8ca]" />
+        <Button size="sm" variant="outline" onClick={onEditChain}>
+          <SlidersHorizontal className="h-3.5 w-3.5 text-primary" />
           编排顺序
         </Button>
       </div>
 
-      {/* Animated Node Chain */}
       <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-        {/* Input Node */}
-        <div className="shrink-0 rounded-xl border border-white/10 bg-[#121822] px-2.5 py-1.5">
-          <div className="text-[10px] uppercase tracking-wider text-[#6f8299]">输入</div>
-          <div className="font-mono-num text-xs font-medium text-[#d8e6f2]">
+        <div className="shrink-0 rounded-xl border border-border bg-[#0e141d] px-2.5 py-1.5">
+          <div className="text-[10px] uppercase tracking-wider text-muted-foreground">输入</div>
+          <div className="font-mono-num text-xs font-medium text-foreground">
             {inputSize.width}×{inputSize.height}
           </div>
         </div>
@@ -69,7 +70,7 @@ export function PipelineRibbon({
         {activeSteps.length === 0 ? (
           <>
             <Connector />
-            <div className="shrink-0 rounded-xl border border-dashed border-white/12 bg-white/[0.02] px-3 py-1.5 text-xs text-[#889bb0]">
+            <div className="shrink-0 rounded-xl border border-dashed border-border bg-white/[0.02] px-3 py-1.5 text-xs text-muted-foreground">
               直通原图（无滤镜）
             </div>
           </>
@@ -86,39 +87,48 @@ export function PipelineRibbon({
                     ? `${out.width}×${out.height}`
                     : "超限";
 
-            const badgeColor =
+            const badgeVariant =
               meta.category === "cnn"
-                ? "text-[#8ee8ca] border-[#8ee8ca]/25 bg-[#8ee8ca]/10"
+                ? "default"
                 : meta.category === "sharpen"
-                  ? "text-[#f3c16c] border-[#f3c16c]/25 bg-[#f3c16c]/10"
-                  : meta.category === "color"
-                    ? "text-[#d4a5ff] border-[#d4a5ff]/25 bg-[#d4a5ff]/10"
-                    : "text-[#7ec2f8] border-[#7ec2f8]/25 bg-[#7ec2f8]/10";
+                  ? "warning"
+                  : meta.category === "resample"
+                    ? "info"
+                    : "secondary";
 
             return (
               <div key={`${step.kind}-${idx}`} className="flex shrink-0 items-center gap-1.5">
                 <Connector />
-                <motion.button
-                  type="button"
-                  onClick={onEditChain}
-                  whileHover={{ y: -1.5, borderColor: "rgba(142,232,202,0.42)" }}
-                  transition={{ type: "spring", stiffness: 450, damping: 28 }}
-                  className="group flex flex-col items-start rounded-xl border border-white/10 bg-[#18202d]/90 px-2.5 py-1.5 text-left transition-colors cursor-pointer"
-                >
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className={`rounded px-1 py-[1px] font-mono-num text-[9.5px] font-semibold border ${badgeColor}`}
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <motion.button
+                      type="button"
+                      onClick={onEditChain}
+                      whileHover={{ y: -1.5 }}
+                      transition={{ type: "spring", stiffness: 460, damping: 28 }}
+                      className="group flex flex-col items-start rounded-xl border border-border bg-secondary/60 px-2.5 py-1.5 text-left transition-colors hover:border-primary/45 hover:bg-secondary cursor-pointer"
                     >
-                      {meta.tag}
-                    </span>
-                    <span className="text-xs font-medium text-[#e4eef6] group-hover:text-[#b7fce3]">
-                      {meta.shortLabel}
-                    </span>
-                  </div>
-                  <div className="mt-0.5 font-mono-num text-[10.5px] text-[#7f93a8]">
-                    {detail}
-                  </div>
-                </motion.button>
+                      <div className="flex items-center gap-1.5">
+                        <Badge
+                          variant={badgeVariant}
+                          className="rounded px-1 py-0 font-mono-num text-[9.5px]"
+                        >
+                          {meta.tag}
+                        </Badge>
+                        <span className="text-xs font-medium text-foreground group-hover:text-primary">
+                          {meta.shortLabel}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 font-mono-num text-[10.5px] text-muted-foreground">
+                        {detail}
+                      </div>
+                    </motion.button>
+                  </TooltipTrigger>
+                  <TooltipContent className="max-w-xs">
+                    <div className="font-mono-num text-[11px] text-primary">{meta.id}</div>
+                    <div className="mt-0.5 text-muted-foreground">{meta.description}</div>
+                  </TooltipContent>
+                </Tooltip>
               </div>
             );
           })
@@ -126,16 +136,15 @@ export function PipelineRibbon({
 
         <Connector />
 
-        {/* Final Output Node */}
         <div
           className={`shrink-0 rounded-xl border px-2.5 py-1.5 ${
             est.overflow
-              ? "border-[#f07d87]/35 bg-[#f07d87]/10"
-              : "border-[#8ee8ca]/30 bg-[#8ee8ca]/10"
+              ? "border-destructive/40 bg-destructive/12"
+              : "border-primary/32 bg-primary/10"
           }`}
         >
-          <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-[#8ee8ca]">
-            {est.overflow && <AlertTriangle className="h-3 w-3 text-[#f07d87]" />}
+          <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-primary">
+            {est.overflow && <AlertTriangle className="h-3 w-3 text-destructive" />}
             输出
           </div>
           <div className="font-mono-num text-xs font-semibold text-[#d2fff0]">
@@ -143,14 +152,14 @@ export function PipelineRibbon({
           </div>
         </div>
       </div>
-    </div>
+    </Card>
   );
 }
 
 function Connector() {
   return (
     <div className="relative flex h-4 w-5 shrink-0 items-center justify-center overflow-hidden">
-      <div className="h-[1.5px] w-full bg-gradient-to-r from-[#8ee8ca]/20 via-[#8ee8ca]/45 to-[#8ee8ca]/20" />
+      <div className="h-[1.5px] w-full bg-gradient-to-r from-primary/20 via-primary/45 to-primary/20" />
       <span className="animate-flow-dot absolute left-0 h-1.5 w-1.5 rounded-full bg-[#b5fae3] shadow-[0_0_6px_#8ee8ca]" />
     </div>
   );
