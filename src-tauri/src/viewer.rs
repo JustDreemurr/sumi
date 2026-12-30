@@ -32,6 +32,9 @@ use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::window::{Fullscreen, Window as WinitWindow, WindowAttributes, WindowId};
 
 mod frame_stats;
+mod pacing;
+mod screenshot;
+use pacing::Pacer;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -57,6 +60,12 @@ pub struct ViewerLaunchSpec {
     pub selected: usize,
     pub strength: i32,
     pub fps: u32,
+    #[serde(default = "default_min_fps")]
+    pub min_fps: u32,
+    #[serde(default)]
+    pub screenshots_dir: String,
+    #[serde(default)]
+    pub screenshot_template: String,
     pub fullscreen: bool,
     #[serde(default = "default_true")]
     pub auto_skip_launcher: bool,
@@ -68,6 +77,8 @@ pub struct ViewerLaunchSpec {
     pub fps_overlay_position: String,
     pub ipc: bool,
 }
+
+fn default_min_fps() -> u32 { 10 }
 
 fn default_hud_pos() -> String {
     "top-right".into()
@@ -173,6 +184,9 @@ struct ViewerApp {
     show_hud: bool,
     hud_corner: HudCorner,
     shift_down: bool,
+    alt_down: bool,
+    screenshot_key_down: bool,
+    screenshots: screenshot::Screenshots,
 
     virtual_target: Size2D,
     stage_override: StageOverride,
@@ -183,14 +197,12 @@ struct ViewerApp {
     last_mapped: (i32, i32),
     wheel_accum: f32,
 
-    period: Duration,
-    next_due: Instant,
+    pacing: Pacer,
     next_housekeeping: Instant,
     next_scan: Instant,
     stats_at: Instant,
     hud_at: Instant,
     toast_redraw_at: Instant,
-    last_active_at: Option<Instant>,
     stats: FrameStats,
     empty_since: Option<Instant>,
     had_image: bool,
@@ -258,7 +270,7 @@ impl ViewerApp {
         let start_in_launcher = spec.auto_skip_launcher && !virtual_target.is_empty();
 
         let now = Instant::now();
-        let period = Duration::from_nanos(1_000_000_000u64.div_ceil(spec.fps.max(1) as u64));
+        let pacing = Pacer::new(now, spec.fps, spec.min_fps);
         let selected = spec.selected.min(spec.profiles.len().saturating_sub(1));
         let show_hud = spec.show_fps_overlay;
         let hud_corner = HudCorner::from_str(&spec.fps_overlay_position);
@@ -278,6 +290,9 @@ impl ViewerApp {
             show_hud,
             hud_corner,
             shift_down: false,
+            alt_down: false,
+            screenshot_key_down: false,
+            screenshots: screenshot::Screenshots::default(),
             virtual_target,
             stage_override: StageOverride::Auto,
             in_launcher_mode: start_in_launcher,
@@ -285,14 +300,12 @@ impl ViewerApp {
             last_client_window: 0,
             last_mapped: (0, 0),
             wheel_accum: 0.0,
-            period,
-            next_due: now,
+            pacing,
             next_housekeeping: now,
             next_scan: now,
             stats_at: now,
             hud_at: now,
             toast_redraw_at: now,
-            last_active_at: None,
             stats: FrameStats::new(now),
             empty_since: None,
             had_image: false,
@@ -427,6 +440,14 @@ impl ViewerApp {
 
     fn tick(&mut self, event_loop: &ActiveEventLoop) {
         self.process_ipc(event_loop);
+        if let Some(gl) = &self.gl_state {
+            if let Some(result) = self.screenshots.poll(&gl.renderer, false) {
+                self.show_toast(match result {
+                    Ok(name) => format!("截图已保存  {name}"),
+                    Err(err) => format!("截图失败  {err}"),
+                });
+            }
+        }
 
         let now = Instant::now();
         if let Some(close_at) = self.closing_at {
@@ -466,6 +487,11 @@ impl ViewerApp {
             };
 
             if dt >= 1.0 {
+                if let Some(gl) = &self.gl_state {
+                    self.pacing.monitor_changed(
+                        gl.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()),
+                    );
+                }
                 if self.trace {
                     let line = format!(
                         "{backend}  ·  {}×{} → {}×{}  ·  采集 {cap_fps}  渲染 {ren_fps}  提交 {swp_fps} FPS  (绘制及交换 {:.1} ms)",
@@ -545,7 +571,7 @@ impl ViewerApp {
             }
         }
 
-        if self.paused_for_editor || now < self.next_due {
+        if self.paused_for_editor || self.closing_at.is_some() || now < self.pacing.next() {
             return;
         }
 
@@ -668,31 +694,36 @@ impl ViewerApp {
 
             if !exited_empty {
                 let result = s.grab(&mut self.frame, force, &mut self.shared);
-                // Limit actual reads (including duplicates), but keep polling for XDamage
-                // when no frame was available. Don't add a full period after rendering.
-                if matches!(result, GrabResult::Updated | GrabResult::Unchanged) {
-                    let candidate = self.next_due + self.period;
-                    self.next_due = if candidate > now {
-                        candidate
-                    } else {
-                        now + self.period
-                    };
-                }
-                match result {
-                    GrabResult::Updated => {
-                        let done_at = Instant::now();
-                        self.stats.captured(done_at);
-                        self.last_active_at = Some(done_at);
-                        self.had_image = true;
-                        if let Some(ref mut gl) = self.gl_state {
-                            gl.renderer.mark_dirty();
+                let read = matches!(result, GrabResult::Updated | GrabResult::Unchanged);
+                let updated = matches!(result, GrabResult::Updated)
+                    && !match (&mut self.gl_state, &self.shared) {
+                        (Some(gl), Some(gpu)) => {
+                            let size = gl.window.inner_size();
+                            unsafe { gl.renderer.duplicate_dma(gpu, Size2D::new(size.width, size.height)) }
                         }
-                        need_redraw = true;
+                        _ => false,
+                    };
+                if let GrabResult::Closed(reason) = result {
+                    close_reason = Some(reason);
+                }
+                let ready = s.win != 0 && !s.size.is_empty()
+                    && (self.shared.is_some() || !self.frame.size().is_empty());
+                if !ready || close_reason.is_some() {
+                    self.pacing.clear_source();
+                }
+                let refresh = self.pacing.refresh_due(now);
+                self.pacing.observed(now, read, updated, updated || refresh);
+                if updated {
+                    self.stats.captured(Instant::now());
+                    self.had_image = true;
+                } else if refresh {
+                    self.stats.forced_refresh();
+                }
+                if updated || refresh {
+                    if let Some(ref mut gl) = self.gl_state {
+                        gl.renderer.mark_dirty();
                     }
-                    GrabResult::Closed(reason) => {
-                        close_reason = Some(reason);
-                    }
-                    GrabResult::Unchanged | GrabResult::Idle => {}
+                    need_redraw = true;
                 }
             }
         }
@@ -821,8 +852,9 @@ impl ViewerApp {
                 true
             }
             KeyCode::F6 => {
-                let msg = self.save_screenshot();
-                self.show_toast(msg);
+                if let Err(err) = self.save_screenshot() {
+                    self.show_toast(format!("截图失败  {err}"));
+                }
                 true
             }
             KeyCode::F7 => {
@@ -915,25 +947,37 @@ impl ViewerApp {
         }
     }
 
-    fn save_screenshot(&self) -> String {
-        let Some(ref gl) = self.gl_state else {
-            return "截图失败".into();
+    fn save_screenshot(&mut self) -> Result<(), String> {
+        let gl = self.gl_state.as_ref().ok_or("渲染窗口尚未就绪")?;
+        if self.source_size().is_empty()
+            || self.src.as_ref().is_some_and(|s| s.win == 0 || s.size.is_empty())
+        {
+            return Err("暂无游戏画面".into());
+        }
+        let template = &self.spec.screenshot_template;
+        let (mut process, mut title) = self.src.as_ref().map(|s| {
+            let w = if s.nested && self.last_client_window != 0 {
+                self.last_client_window
+            } else {
+                s.win
+            };
+            s.screenshot_names(w, template.contains("%WT"))
+        }).unwrap_or_default();
+        let path = match &self.spec.source {
+            ViewerSource::Image { path } => Some(path),
+            ViewerSource::Virtual { args, .. } => args.iter()
+                .find(|arg| arg.to_ascii_lowercase().ends_with(".exe")).or(args.first()),
+            ViewerSource::Window { .. } => None,
         };
-        let sz = gl.window.inner_size();
-        if sz.width == 0 || sz.height == 0 {
-            return "截图失败".into();
+        if process.is_empty() {
+            if let Some(path) = path {
+                process = path.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
+            }
         }
-        let dir = dirs::picture_dir().unwrap_or_else(|| PathBuf::from("."));
-        if std::fs::create_dir_all(&dir).is_err() {
-            return "截图失败".into();
+        if title.is_empty() {
+            title.clone_from(&process);
         }
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%3f");
-        let file = dir.join(format!("Sumi-{stamp}.png"));
-        let rgba = unsafe { gl.renderer.grab_framebuffer(Size2D::new(sz.width, sz.height)) };
-        match image::RgbaImage::from_raw(sz.width, sz.height, rgba) {
-            Some(img) if img.save(&file).is_ok() => format!("已保存  {}", file.display()),
-            _ => "截图失败".into(),
-        }
+        self.screenshots.take(&gl.renderer, &self.spec.screenshots_dir, template, &process, &title)
     }
 
     fn finish(&mut self, event_loop: &ActiveEventLoop) {
@@ -941,6 +985,11 @@ impl ViewerApp {
         if let Some(mut gl) = self.gl_state.take() {
             unsafe {
                 let _ = gl.context.make_current(&gl.surface);
+                while let Some(result) = self.screenshots.poll(&gl.renderer, true) {
+                    if let Err(err) = result {
+                        eprintln!("Sumi: 截图失败  {err}");
+                    }
+                }
                 gl.renderer.cleanup();
                 let _ = gl.context.make_not_current_in_place();
             }
@@ -1188,6 +1237,9 @@ impl ApplicationHandler for ViewerApp {
             );
         }
 
+        self.pacing.monitor_changed(
+            window.current_monitor().and_then(|m| m.refresh_rate_millihertz()),
+        );
         self.gl_state = Some(GlState {
             window,
             surface,
@@ -1213,16 +1265,8 @@ impl ApplicationHandler for ViewerApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.tick(event_loop);
         let now = Instant::now();
-        let wake_at = if self.src.is_some() && !self.paused_for_editor {
-            if now < self.next_due {
-                self.next_due
-            } else {
-                let recently_active = self
-                    .last_active_at
-                    .map(|t| now.duration_since(t) < Duration::from_millis(250))
-                    .unwrap_or(true);
-                now + Duration::from_millis(if recently_active { 1 } else { 4 })
-            }
+        let wake_at = if self.src.is_some() && !self.paused_for_editor && self.closing_at.is_none() {
+            self.pacing.next().min(now + Duration::from_millis(16))
         } else {
             now + Duration::from_millis(33)
         };
@@ -1235,7 +1279,18 @@ impl ApplicationHandler for ViewerApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if matches!(&event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
+            | WindowEvent::CursorMoved { .. } | WindowEvent::MouseWheel { .. }) {
+            self.pacing.input(Instant::now());
+        }
         match event {
+            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(gl) = &self.gl_state {
+                    self.pacing.monitor_changed(
+                        gl.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()),
+                    );
+                }
+            }
             WindowEvent::CloseRequested => {
                 self.finish(event_loop);
             }
@@ -1249,7 +1304,14 @@ impl ApplicationHandler for ViewerApp {
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.shift_down = modifiers.state().shift_key();
+                self.alt_down = modifiers.state().alt_key();
+            }
             WindowEvent::Focused(false) => {
+                self.shift_down = false;
+                self.alt_down = false;
+                self.screenshot_key_down = false;
                 if let Some(ref mut s) = self.src {
                     s.release();
                 }
@@ -1312,8 +1374,23 @@ impl ApplicationHandler for ViewerApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 let down = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    if matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
-                        self.shift_down = down;
+                    // XWayland can deliver physical modifier keys without a
+                    // ModifiersChanged event (e.g. input forwarded via XTest).
+                    match code {
+                        KeyCode::ShiftLeft | KeyCode::ShiftRight => self.shift_down = down,
+                        KeyCode::AltLeft | KeyCode::AltRight => self.alt_down = down,
+                        _ => {}
+                    }
+                    if code == KeyCode::KeyS {
+                        if down && !event.repeat && self.alt_down && self.shift_down {
+                            self.screenshot_key_down = true;
+                            self.handle_hotkey(KeyCode::F6, event_loop);
+                            return;
+                        }
+                        if self.screenshot_key_down {
+                            self.screenshot_key_down = down;
+                            return;
+                        }
                     }
                     let is_hotkey = matches!(
                         code,
@@ -1362,6 +1439,7 @@ impl ApplicationHandler for ViewerApp {
                 if let Some(ref mut gl) = self.gl_state {
                     let sz = gl.window.inner_size();
                     let canvas = Size2D::new(sz.width, sz.height);
+                    gl.renderer.osd_scale = (gl.window.scale_factor() as f32).clamp(1.0, 3.0);
                     let prev_rendered = gl.renderer.rendered;
                     let t0 = Instant::now();
                     unsafe {

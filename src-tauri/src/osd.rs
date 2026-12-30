@@ -2,8 +2,18 @@ use fontdue::{Font, FontSettings};
 use std::path::PathBuf;
 use std::process::Command;
 
-const HUD_W: u32 = 340;
-const HUD_H: u32 = 196;
+// Native counterpart of the dark shadcn/ui Zinc theme in src/styles/index.css.
+const CARD: [u8; 4] = [18, 18, 21, 240];
+const BORDER: [u8; 4] = [255, 255, 255, 32];
+const FOREGROUND: [u8; 3] = [250, 250, 250];
+const SECONDARY: [u8; 3] = [212, 212, 216];
+const MUTED: [u8; 3] = [172, 172, 181];
+const RADIUS: f32 = 10.0;
+const HUD_W: u32 = 304;
+const HUD_H: u32 = 128;
+const PAD: i32 = 12;
+const RIGHT: i32 = HUD_W as i32 - PAD;
+const COLUMN: i32 = (RIGHT - PAD) / 4;
 
 pub struct OsdRenderer {
     font: Option<Font>,
@@ -34,13 +44,11 @@ pub struct PerfHudData<'a> {
 }
 
 const FG: [u8; 3] = [250, 250, 250];
-const MUTED: [u8; 3] = [174, 174, 184];
 const LINE: [u8; 3] = [63, 63, 70];
-const GREEN: [u8; 3] = [52, 211, 153];
 
 fn card(w: u32, h: u32) -> OsdBitmap {
     let mut rgba = vec![0; (w * h * 4) as usize];
-    draw_rounded_card(&mut rgba, w, h, 12., [16, 16, 19, 242], [255, 255, 255, 52]);
+    draw_rounded_card(&mut rgba, w, h, RADIUS, CARD, BORDER);
     OsdBitmap {
         width: w,
         height: h,
@@ -97,57 +105,43 @@ impl OsdBitmap {
         self.text(f, right - w + 8, top + 16, 12., s, FG);
         right - w
     }
-    fn pulse(&mut self, x: i32, y: i32, c: [u8; 3]) {
-        for pair in [(0, 9), (4, 9), (7, 1), (12, 17), (15, 9), (19, 9)].windows(2) {
-            draw_line(
-                &mut self.rgba,
-                self.width,
-                self.height,
-                x + pair[0].0,
-                y + pair[0].1,
-                x + pair[1].0,
-                y + pair[1].1,
-                c,
-                255,
-            );
-        }
-    }
-}
-
-fn fit(f: &Font, s: &str, size: f32, limit: i32) -> String {
-    let mut w = 0.;
-    let mut cut = 0;
-    let dots = measure_text(f, size, "…") as f32;
-    for (i, ch) in s.char_indices() {
-        w += f.metrics(ch, size).advance_width;
-        if w > limit as f32 {
-            return format!("{}…", &s[..cut]);
-        }
-        if w + dots <= limit as f32 {
-            cut = i + ch.len_utf8();
-        }
-    }
-    s.to_owned()
 }
 
 impl OsdRenderer {
     pub fn new() -> Self {
-        let mut bg = card(HUD_W, HUD_H);
-        bg.line(16, 43, 324);
-        bg.line(16, 137, 324);
+        let mut hud_bg = vec![0u8; (HUD_W * HUD_H * 4) as usize];
+        draw_rounded_card(&mut hud_bg, HUD_W, HUD_H, RADIUS, CARD, BORDER);
+        for x in PAD..RIGHT {
+            blend_px(&mut hud_bg, HUD_W, HUD_H, x, 81, 255, 255, 255, 32);
+        }
         Self {
             font: load_system_font(),
-            hud_bg: bg.rgba,
+            hud_bg,
         }
     }
 
+    pub fn render_pill(&self, text: &str, font_size: f32) -> Option<OsdBitmap> {
+        let font = self.font.as_ref()?;
+        // Toast content may include paths, imported profile names and error messages.
+        // Bound the bitmap before rasterizing user-controlled strings.
+        let lines: Vec<_> = text.lines().take(8)
+            .map(|line| fit_text(font, font_size, line, 640))
+            .collect();
+        let max_w = lines.iter().map(|line| measure_text(font, font_size, line)).max()?;
+        let line_height = (font_size * 1.5).ceil() as i32;
+        let width = (max_w + 32) as u32;
+        let height = (lines.len() as i32 * line_height + 16) as u32;
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        draw_rounded_card(&mut rgba, width, height, RADIUS, CARD, BORDER);
+        for (i, line) in lines.iter().enumerate() {
+            let baseline = 8 + i as i32 * line_height + (font_size * 1.1).round() as i32;
+            draw_text(font, &mut rgba, width, height, 16, baseline, font_size, line, FOREGROUND);
+        }
+        Some(OsdBitmap { width, height, rgba })
+    }
+
     pub fn render_notice(&self, text: &str) -> Option<OsdBitmap> {
-        let f = self.font.as_ref()?;
-        let msg = fit(f, text, 15., 544);
-        let mut b = card((measure_text(f, 15., &msg) + 62) as u32, 50);
-        b.pulse(16, 15, GREEN);
-        b.text(f, 46, 31, 15., &msg, FG);
-        Some(b)
+        self.render_pill(text, 15.0)
     }
 
     pub fn render_help(&self) -> Option<OsdBitmap> {
@@ -164,7 +158,7 @@ impl OsdRenderer {
                     ("分屏对比", "F2"),
                     ("切换方案", "F3"),
                     ("调整强度", "F4 / F5"),
-                    ("保存截图", "F6"),
+                    ("保存截图", "F6 / Alt+Shift+S"),
                     ("编辑滤镜", "F7"),
                 ],
             ),
@@ -193,111 +187,120 @@ impl OsdRenderer {
         Some(b)
     }
 
-    pub fn render_perf_hud(&self, d: &PerfHudData<'_>) -> Option<OsdBitmap> {
-        let f = self.font.as_ref()?;
-        let mut b = OsdBitmap {
-            width: HUD_W,
-            height: HUD_H,
-            rgba: self.hud_bg.clone(),
-        };
-        let samples = d.frametimes_ms;
-        let accent = if samples.is_empty() {
-            MUTED
-        } else if d.frametime_ms <= 18.5 {
-            GREEN
-        } else if d.frametime_ms <= 34. {
-            [251, 191, 36]
+    pub fn render_perf_hud(&self, data: &PerfHudData<'_>) -> Option<OsdBitmap> {
+        let font = self.font.as_ref()?;
+        let mut rgba = self.hud_bg.clone();
+        let idle = data.render_fps == 0;
+        let sampled = !idle && !data.frametimes_ms.is_empty();
+        let interval = if sampled {
+            format_ms(data.frametime_ms)
+        } else if idle {
+            "静止帧".into()
         } else {
-            [251, 113, 133]
+            "采样中".into()
         };
-        b.pulse(16, 12, accent);
-        let left = b.badge(f, 324, 11, d.backend);
-        let title = fit(f, d.profile_name, 14., left - 56);
-        b.text(f, 45, 27, 14., &title, FG);
-
-        let ms = if samples.is_empty() {
-            if d.render_fps == 0 {
-                "静止".into()
-            } else {
-                "采样中".into()
-            }
-        } else {
-            format!("{:.1} ms", d.frametime_ms)
-        };
-        let low = if samples.is_empty() {
-            "—".into()
-        } else {
-            d.one_pct_low_fps.to_string()
-        };
-        let w = b.text(f, 16, 80, 30., &d.render_fps.to_string(), FG);
-        b.text(f, 22 + w, 79, 13., "FPS", MUTED);
-        b.text(f, 139, 63, 12., "帧时间", MUTED);
-        b.text(f, 139, 84, 16., &fit(f, &ms, 16., 103), FG);
-        b.right(f, 324, 63, 12., "1% Low", MUTED);
-        b.right(f, 324, 84, 16., &low, FG);
-
-        let max = samples.iter().copied().fold(34., f32::max);
-        let y = |v: f32| 128 - (v / max * 32.).round() as i32;
-        let guide = y(1000. / 60.);
-        for x in (16..324).step_by(6) {
-            b.line(x, guide, x + 3);
-        }
-        if !samples.is_empty() {
-            let mut prev = y(samples[0]);
-            for x in 0..308 {
-                let t = x as f32 / 307. * (samples.len() - 1) as f32;
-                let i = t.floor() as usize;
-                let v =
-                    samples[i] + (samples[(i + 1).min(samples.len() - 1)] - samples[i]) * t.fract();
-                let py = y(v);
-                for row in py..129 {
-                    blend_px(
-                        &mut b.rgba,
-                        HUD_W,
-                        HUD_H,
-                        x + 16,
-                        row,
-                        accent[0],
-                        accent[1],
-                        accent[2],
-                        ((129 - row) * 2) as u8,
-                    );
-                }
-                draw_line(
-                    &mut b.rgba,
-                    HUD_W,
-                    HUD_H,
-                    (x + 15).max(16),
-                    prev,
-                    x + 16,
-                    py,
-                    accent,
-                    250,
-                );
-                prev = py;
-            }
-        }
-        let res = format!("{}×{}  →  {}×{}", d.src_w, d.src_h, d.dst_w, d.dst_h);
-        b.text(f, 16, 159, 13., &res, FG);
-        b.right(f, 324, 159, 13., d.stage_label, MUTED);
-        b.text(
-            f,
-            16,
-            181,
-            12.,
-            &format!("采集 {}    总提交 {}", d.capture_fps, d.swap_fps),
-            MUTED,
+        let fps = format_count(data.render_fps);
+        let size = if fps.len() > 3 { 21.0 } else { 26.0 };
+        let number_width = draw_text(
+            font, &mut rgba, HUD_W, HUD_H, PAD, 32, size, &fps,
+            if idle { MUTED } else { FOREGROUND },
         );
-        b.right(
-            f,
-            324,
-            181,
-            12.,
-            &format!("绘制+提交 {:.1} ms", d.draw_ms),
-            MUTED,
+        let unit_x = PAD + number_width + 4;
+        let unit_w = draw_text(font, &mut rgba, HUD_W, HUD_H, unit_x, 31, 12.0, "FPS", MUTED);
+        let time_x = RIGHT - measure_text(font, 13.0, &interval);
+        draw_text(font, &mut rgba, HUD_W, HUD_H, time_x, 27, 13.0, &interval, SECONDARY);
+        let graph_left = (unit_x + unit_w + 10).max(100);
+        let graph_right = (time_x - 10).min(RIGHT - 68);
+        draw_history(&mut rgba, graph_left, graph_right, if sampled { data.frametimes_ms } else { &[] });
+
+        let low = if sampled { format_count(data.one_pct_low_fps) } else { "—".into() };
+        let draw = if idle { "—".into() } else { format_ms(data.draw_ms) };
+        let columns = [
+            ("1% Low", low),
+            ("采集", format_count(data.capture_fps)),
+            ("总提交", format_count(data.swap_fps)),
+            ("绘制+提交", draw),
+        ];
+        for (i, (label, value)) in columns.iter().enumerate() {
+            let x = PAD + i as i32 * COLUMN;
+            draw_text(font, &mut rgba, HUD_W, HUD_H, x, 53, 11.0, label, MUTED);
+            let size = if measure_text(font, 14.0, value) > COLUMN { 12.0 } else { 14.0 };
+            draw_text(font, &mut rgba, HUD_W, HUD_H, x, 71, size, value, FOREGROUND);
+        }
+
+        let resolution = format!(
+            "{}×{} → {}×{}", data.src_w, data.src_h, data.dst_w, data.dst_h
         );
-        Some(b)
+        for (y, left, right) in [
+            (99, resolution.as_str(), data.backend),
+            (117, data.profile_name, data.stage_label),
+        ] {
+            let right = fit_text(font, 12.0, right, 92);
+            let x = RIGHT - measure_text(font, 12.0, &right);
+            let left = fit_text(font, 12.0, left, x - PAD - 12);
+            draw_text(font, &mut rgba, HUD_W, HUD_H, PAD, y, 12.0, &left, SECONDARY);
+            draw_text(font, &mut rgba, HUD_W, HUD_H, x, y, 12.0, &right, MUTED);
+        }
+        Some(OsdBitmap { width: HUD_W, height: HUD_H, rgba })
     }
+}
+
+fn format_count(n: u32) -> String {
+    if n > 9999 { "9999+".into() } else { n.to_string() }
+}
+
+fn format_ms(ms: f32) -> String {
+    if !ms.is_finite() || ms < 0.0 {
+        "—".into()
+    } else if ms >= 1000.0 {
+        format!("{:.1} s", (ms / 1000.0).min(999.9))
+    } else {
+        format!("{ms:.1} ms")
+    }
+}
+
+// Keep the 60 Hz reference visible even when a single slow frame sets the scale.
+// Draw connected samples so both sparse updates and subpixel spikes are visible.
+fn draw_history(rgba: &mut [u8], left: i32, right: i32, samples: &[f32]) {
+    let ceiling = samples.iter().copied().fold(33.34, f32::max);
+    let y = |ms: f32| 33 - (ms / ceiling * 21.0).clamp(0.0, 21.0).round() as i32;
+    let guide = y(1000.0 / 60.0);
+    for x in (left..right).step_by(4) {
+        blend_px(rgba, HUD_W, HUD_H, x, guide, 255, 255, 255, 65);
+    }
+    let mut previous = None;
+    let span = samples.len().saturating_sub(1).max(1);
+    for (i, &ms) in samples.iter().rev().enumerate() {
+        let x = right - (i as f32 / span as f32 * (right - left) as f32).round() as i32;
+        let point = (x, y(ms));
+        let (px, py) = previous.unwrap_or(point);
+        draw_line(rgba, HUD_W, HUD_H, px, py, point.0, point.1, FOREGROUND, 220);
+        previous = Some(point);
+    }
+}
+
+/// Fit a single line using the same glyph advances as draw_text.
+fn fit_text(font: &Font, size: f32, text: &str, width: i32) -> String {
+    let mut line = String::new();
+    let mut used = 0.0;
+    let dots = font.metrics('…', size).advance_width;
+    let mut cut = 0;
+    for ch in text.chars().take(512) {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        used += font.metrics(ch, size).advance_width;
+        if used > width as f32 {
+            line.truncate(cut);
+            if dots <= width as f32 {
+                line.push('…');
+            }
+            return line;
+        }
+        line.push(ch);
+        if used + dots <= width as f32 {
+            cut = line.len();
+        }
+    }
+    line
 }
 
 fn draw_rounded_card(
@@ -394,9 +397,7 @@ fn draw_glyphs(
                 if cov == 0 {
                     continue;
                 }
-                blend_px(
-                    rgba, width, height, tx, ty, color[0], color[1], color[2], cov,
-                );
+                blend_px(rgba, width, height, tx, ty, color[0], color[1], color[2], cov);
             }
         }
     }
@@ -433,20 +434,8 @@ fn draw_line(
         let t = s as f32 / steps as f32;
         let x = (x0 as f32 + (x1 - x0) as f32 * t).round() as i32;
         let y = (y0 as f32 + (y1 - y0) as f32 * t).round() as i32;
-        blend_px(
-            rgba, width, height, x, y, color[0], color[1], color[2], alpha,
-        );
-        blend_px(
-            rgba,
-            width,
-            height,
-            x,
-            y + 1,
-            color[0],
-            color[1],
-            color[2],
-            alpha / 2,
-        );
+        blend_px(rgba, width, height, x, y, color[0], color[1], color[2], alpha);
+        blend_px(rgba, width, height, x, y + 1, color[0], color[1], color[2], alpha / 2);
     }
 }
 
@@ -476,12 +465,46 @@ fn load_system_font() -> Option<Font> {
         candidates.push(PathBuf::from(fallback));
     }
 
+    // fc-match can choose a Latin-only face even for lang=zh.
+    let mut latin = None;
     for path in candidates {
         if let Ok(bytes) = std::fs::read(&path) {
             if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
-                return Some(font);
+                if font.lookup_glyph_index('帧') != 0 {
+                    return Some(font);
+                }
+                latin.get_or_insert(font);
             }
         }
     }
-    None
+    latin
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_distinguishes_idle_single_frame_and_spikes() {
+        let mut pixels = vec![0; (HUD_W * HUD_H * 4) as usize];
+        draw_history(&mut pixels, 100, 220, &[]);
+        let idle = pixels.clone();
+        draw_history(&mut pixels, 100, 220, &[16.0]);
+        assert_ne!(pixels, idle);
+        draw_history(&mut pixels, 100, 220, &[16.0, 200.0, 16.0]);
+        let peak = (12 * HUD_W as usize + 160) * 4;
+        assert!(pixels[peak] > 180);
+        assert!(pixels[36 * HUD_W as usize * 4..].iter().all(|&px| px == 0));
+    }
+
+    #[test]
+    fn imported_profiles_fit_their_column_without_cutting_utf8() {
+        let Some(font) = load_system_font() else { return };
+        let text = "游戏画面 A B".repeat(60);
+        let short = fit_text(&font, 12.0, &text, 150);
+        assert!(short.ends_with('…'));
+        assert!(measure_text(&font, 12.0, &short) <= 150);
+        assert_eq!(fit_text(&font, 12.0, "A\nB", 150), "A B");
+        assert_eq!(fit_text(&font, 12.0, "test", 0), "");
+    }
 }

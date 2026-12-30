@@ -22,6 +22,9 @@ export interface AppConfig {
   selected: number;
   amount: number;
   fps_index: number;
+  min_fps: number;
+  screenshots_dir: string;
+  screenshot_template: string;
   full: boolean;
   virtual_size: string;
   virtual_gpu: boolean;
@@ -152,7 +155,7 @@ export interface WireShaderPass {
   glsl: string;
 }
 
-export const FPS_OPTIONS = [30, 60, 15, 90, 120, 144, 160] as const;
+export const FPS_OPTIONS = [30, 60, 15, 90, 120, 144, 160, 0] as const;
 
 export const SCALE_LABELS = [
   "相对上一步",

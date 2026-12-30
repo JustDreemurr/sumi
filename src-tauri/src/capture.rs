@@ -468,7 +468,23 @@ impl Source {
             self.error = "分辨率格式无效".into();
             return false;
         };
-        let hz = fps.max(60).to_string();
+        // Gamescope starts before the viewer has a winit monitor. Pick an
+        // active host mode for the virtual display, then let the viewer pace
+        // against its own monitor (including after moving between outputs).
+        let hz = if fps == 0 {
+            Command::new("xrandr").arg("--current").output().ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| {
+                    String::from_utf8_lossy(&out.stdout)
+                        .split_whitespace()
+                        .filter_map(|word| word.split_once('*')?.0.parse::<f32>().ok())
+                        .filter(|hz| (1.0..=1000.0).contains(hz))
+                        .map(|hz| hz.round() as u32)
+                        .max()
+                }).unwrap_or(60)
+        } else {
+            fps
+        }.max(60).to_string();
 
         let mut cmd = Command::new("gamescope");
         for key in [
@@ -795,6 +811,20 @@ impl Source {
             XFree(data2 as *mut _);
         }
         dialog
+    }
+
+    pub fn screenshot_names(&self, window: Window, title_needed: bool) -> (String, String) {
+        if window == 0 || self.display.is_null() {
+            return (String::new(), String::new());
+        }
+        let process = unsafe { self.window_process_name(window) };
+        let title = if title_needed {
+            self.windows().into_iter().find(|w| w.id == window)
+                .map(|w| w.title).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        (process, title)
     }
 
     unsafe fn window_process_name(&self, w: Window) -> String {

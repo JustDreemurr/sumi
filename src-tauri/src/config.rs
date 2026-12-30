@@ -10,6 +10,9 @@ pub struct AppConfig {
     pub selected: usize,
     pub amount: i32,
     pub fps_index: usize,
+    pub min_fps: u32,
+    pub screenshots_dir: String,
+    pub screenshot_template: String,
     pub full: bool,
     pub virtual_size: String,
     pub virtual_gpu: bool,
@@ -30,7 +33,10 @@ impl Default for AppConfig {
             profiles: default_profiles(),
             selected: 0,
             amount: 100,
-            fps_index: 4, // 120 FPS
+            fps_index: 7, // Automatic display refresh ceiling
+            min_fps: 10,
+            screenshots_dir: String::new(),
+            screenshot_template: "%PN:20%".into(),
             full: true,
             virtual_size: "1920x1080".into(),
             virtual_gpu: which_exists("gamescope"),
@@ -43,6 +49,17 @@ impl Default for AppConfig {
             fps_overlay_position: "top-right".into(),
             display_migration: true,
             presets_v2_migrated: true,
+        }
+    }
+}
+
+impl AppConfig {
+    pub(crate) fn normalize_frame_rates(&mut self) {
+        if self.fps_index >= crate::FPS_OPTIONS.len() {
+            self.fps_index = 7;
+        }
+        if !matches!(self.min_fps, 0 | 1 | 5 | 10 | 15) {
+            self.min_fps = 10;
         }
     }
 }
@@ -88,9 +105,7 @@ pub fn load_config() -> AppConfig {
     }
     cfg.amount = cfg.amount.clamp(0, 100);
     cfg.launcher_size_ratio = cfg.launcher_size_ratio.clamp(30, 100);
-    if cfg.fps_index > 6 {
-        cfg.fps_index = 4;
-    }
+    cfg.normalize_frame_rates();
 
     // Legacy 4K Steins;Gate profile auto-migration parity
     if !cfg.display_migration {
@@ -173,4 +188,28 @@ fn try_read_legacy_qt_profiles() -> Option<Vec<Profile>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_indices_keep_their_ceiling_and_gain_dynamic_defaults() {
+        for (index, rate) in [30, 60, 15, 90, 120, 144, 160].into_iter().enumerate() {
+            let cfg: AppConfig = serde_json::from_value(serde_json::json!({
+                "fps_index": index
+            })).unwrap();
+            assert_eq!(crate::FPS_OPTIONS[cfg.fps_index], rate);
+            assert_eq!(cfg.min_fps, 10);
+            assert_eq!(cfg.screenshot_template, "%PN:20%");
+            assert!(cfg.screenshots_dir.is_empty());
+        }
+        let mut cfg = AppConfig::default();
+        assert_eq!(crate::FPS_OPTIONS[cfg.fps_index], 0);
+        cfg.fps_index = 99;
+        cfg.min_fps = 0;
+        cfg.normalize_frame_rates();
+        assert_eq!((cfg.fps_index, cfg.min_fps), (7, 0));
+    }
 }

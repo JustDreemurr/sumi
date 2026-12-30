@@ -626,6 +626,15 @@ export default function App() {
                       selectedMonitor={selectedMonitor}
                       onSelectMonitor={setSelectedMonitor}
                       fpsIndex={config.fps_index}
+                      minFps={config.min_fps}
+                      onMinimumChange={(v) => void persistConfig({ ...config, min_fps: v })}
+                      screenshot={{
+                        directory: config.screenshots_dir,
+                        template: config.screenshot_template,
+                        onSave: (directory, template) => void persistConfig({
+                          ...config, screenshots_dir: directory, screenshot_template: template,
+                        }),
+                      }}
                       onFpsIndexChange={(idx) => void persistConfig({ ...config, fps_index: idx })}
                       fullscreen={config.full}
                       onFullscreenChange={(v) => void persistConfig({ ...config, full: v })}
@@ -649,9 +658,9 @@ export default function App() {
                     <Hotkey k="F2" label="分屏对比" />
                     <Hotkey k="F3" label="切换方案" />
                     <Hotkey k="F4/F5" label="强度" />
-                    <Hotkey k="F6" label="截图" />
+                    <Hotkey k="Alt+Shift+S / F6" label="截图" />
                     <Hotkey k="F7" label="实时编排" />
-                    <Hotkey k="F8" label="帧率监控" />
+                    <Hotkey k="F8" label="状态栏" />
                     <Hotkey k="Shift+F8" label="监控位置" />
                     <Hotkey k="F9" label="直通/缩放" />
                     <Hotkey k="F11" label="全屏" />

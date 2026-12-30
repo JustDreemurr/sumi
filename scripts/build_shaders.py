@@ -89,14 +89,15 @@ vec2 rgb2uv_bt601(vec3 c) {
 
 BT709_YUV_HELPERS = """
 vec3 merge_luma_bt709(float y, vec3 rgb) {
-  float y0 = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-  float cb = (rgb.b - y0) / 1.8556;
-  float cr = (rgb.r - y0) / 1.5748;
-  return clamp(vec3(
-    y + 1.5748 * cr,
-    y - 0.187324 * cb - 0.468124 * cr,
-    y + 1.8556 * cb
-  ), 0.0, 1.0);
+  // Preserve the predicted Y even at saturated edges. Clamping channels
+  // independently changes Y and introduces a hue shift at the gamut boundary.
+  vec3 chroma = rgb - vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722)));
+  float hi = max(max(chroma.r, chroma.g), chroma.b);
+  float lo = min(min(chroma.r, chroma.g), chroma.b);
+  float scale = 1.0;
+  if (hi > 1.0 - y) scale = (1.0 - y) / hi;
+  if (-lo > y) scale = min(scale, y / -lo);
+  return clamp(vec3(y) + scale * chroma, 0.0, 1.0);
 }
 """
 
@@ -795,6 +796,7 @@ def build_full_glsl(p: PassSpec, version: str) -> str:
     if "es" in version:
         hdr.append("precision highp float;")
         hdr.append("precision highp int;")
+        hdr.append("precision highp sampler2D;")
     hdr.append("in vec2 uv;")
     hdr.append("uniform vec2 u_srcSize;")
     hdr.append("uniform vec2 u_dstSize;")
