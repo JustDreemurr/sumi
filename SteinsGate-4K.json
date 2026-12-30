@@ -1,0 +1,17 @@
+{
+  "scalingModes": [
+    {
+      "name": "Steins;Gate · 4K 输入 · 还原尺寸后放大",
+      "effects": [
+        {"name":"Bilinear","scalingType":2,"scale":{"x":1920,"y":1080}},
+        {"name":"Anime4K\\Anime4K_Upscale_S"}
+      ]
+    },
+    {
+      "name": "Steins;Gate · 4K 输入 · 保留文字轻锐化",
+      "effects": [
+        {"name":"CAS\\CAS","parameters":{"sharpness":0.12}}
+      ]
+    }
+  ]
+}

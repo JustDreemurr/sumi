@@ -1,0 +1,1097 @@
+use crate::capture::{CpuFrame, GrabResult, Source};
+use crate::chain::{Profile, Size2D};
+use crate::config::{load_config, save_config};
+use crate::gpu::SharedFrame;
+use crate::render::Renderer;
+use crate::x11_ffi::{XKeysymToKeycode, Window};
+use glutin::config::ConfigTemplateBuilder;
+use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext, Version};
+use glutin::display::GetGlDisplay;
+use glutin::prelude::*;
+use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
+use glutin_winit::{DisplayBuilder, GlWindow};
+use raw_window_handle::HasWindowHandle;
+use serde::{Deserialize, Serialize};
+use std::ffi::CString;
+use std::io::{BufRead, Write};
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::platform::scancode::PhysicalKeyExtScancode;
+use winit::window::{Fullscreen, Window as WinitWindow, WindowAttributes, WindowId};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ViewerSource {
+    Image { path: String },
+    Window { window_id: u64 },
+    Virtual {
+        args: Vec<String>,
+        resolution: String,
+        use_gamescope: bool,
+        wrapped: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViewerLaunchSpec {
+    pub source: ViewerSource,
+    pub profiles: Vec<Profile>,
+    pub selected: usize,
+    pub strength: i32,
+    pub fps: u32,
+    pub fullscreen: bool,
+    pub ipc: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum ViewerCommand {
+    ApplyProfile { index: usize, profile: Profile },
+    SetStrength { strength: i32 },
+    SelectProfile { index: usize },
+    Resume,
+    Close,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ViewerEvent {
+    Started,
+    OpenEditor {
+        profile_index: usize,
+        profile: Profile,
+        source_size: Size2D,
+        viewport_size: Size2D,
+    },
+    Stats {
+        backend: String,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        capture_fps: u32,
+        render_fps: u32,
+        swap_fps: u32,
+    },
+    Error {
+        message: String,
+    },
+    Closed {
+        selected: usize,
+        strength: i32,
+    },
+}
+
+fn emit_ipc(enabled: bool, event: &ViewerEvent) {
+    if !enabled {
+        return;
+    }
+    if let Ok(line) = serde_json::to_string(event) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
+}
+
+struct GlState {
+    window: WinitWindow,
+    surface: Surface<WindowSurface>,
+    context: PossiblyCurrentContext,
+    renderer: Renderer,
+}
+
+struct ViewerApp {
+    spec: ViewerLaunchSpec,
+    ipc_rx: Option<Receiver<ViewerCommand>>,
+    gl_state: Option<GlState>,
+
+    src: Option<Source>,
+    frame: CpuFrame,
+    shared: Option<SharedFrame>,
+
+    profiles: Vec<Profile>,
+    selected: usize,
+    strength: i32,
+    compare: bool,
+    paused_for_editor: bool,
+    show_hud: bool,
+
+    last_mapped: (i32, i32),
+    wheel_accum: f32,
+
+    period: Duration,
+    next_due: Instant,
+    next_housekeeping: Instant,
+    next_scan: Instant,
+    stats_at: Instant,
+    empty_since: Option<Instant>,
+    had_image: bool,
+    captured: u64,
+    swaps: u64,
+    last_render: u64,
+    last_swap: u64,
+    trace: bool,
+
+    toast_until: Option<Instant>,
+    toast_set_at: Option<Instant>,
+    closing_at: Option<Instant>,
+    pending_toast: Option<String>,
+    startup_error: Option<String>,
+}
+
+impl ViewerApp {
+    fn new(spec: ViewerLaunchSpec, ipc_rx: Option<Receiver<ViewerCommand>>) -> Result<Self, String> {
+        let mut src = None;
+        let mut frame = CpuFrame::default();
+
+        match &spec.source {
+            ViewerSource::Image { path } => {
+                frame = CpuFrame::from_image_path(&PathBuf::from(path))?;
+            }
+            ViewerSource::Window { window_id } => {
+                let mut s = Source::default();
+                if !s.open(None) || !s.attach(*window_id as Window) {
+                    return Err(if s.error.is_empty() {
+                        "无法接入目标窗口".into()
+                    } else {
+                        s.error.clone()
+                    });
+                }
+                src = Some(s);
+            }
+            ViewerSource::Virtual {
+                args,
+                resolution,
+                use_gamescope,
+                wrapped,
+            } => {
+                let mut s = Source::default();
+                if !s.launch(
+                    args.clone(),
+                    resolution,
+                    *use_gamescope,
+                    spec.fps,
+                    *wrapped,
+                ) {
+                    return Err(if s.error.is_empty() {
+                        "无法启动虚拟显示器".into()
+                    } else {
+                        s.error.clone()
+                    });
+                }
+                src = Some(s);
+            }
+        }
+
+        let now = Instant::now();
+        let period = Duration::from_nanos(1_000_000_000 / spec.fps.max(1) as u64);
+        let selected = spec.selected.min(spec.profiles.len().saturating_sub(1));
+
+        Ok(Self {
+            profiles: spec.profiles.clone(),
+            selected,
+            strength: spec.strength.clamp(0, 100),
+            spec,
+            ipc_rx,
+            gl_state: None,
+            src,
+            frame,
+            shared: None,
+            compare: false,
+            paused_for_editor: false,
+            show_hud: false,
+            last_mapped: (0, 0),
+            wheel_accum: 0.0,
+            period,
+            next_due: now,
+            next_housekeeping: now,
+            next_scan: now,
+            stats_at: now,
+            empty_since: None,
+            had_image: false,
+            captured: 0,
+            swaps: 0,
+            last_render: 0,
+            last_swap: 0,
+            trace: std::env::var_os("SUMI_STATS").is_some(),
+            toast_until: None,
+            toast_set_at: None,
+            closing_at: None,
+            pending_toast: None,
+            startup_error: None,
+        })
+    }
+
+    fn source_size(&self) -> Size2D {
+        self.shared
+            .as_ref()
+            .map(|g| g.size)
+            .unwrap_or_else(|| self.frame.size())
+    }
+
+    fn show_toast(&mut self, text: impl Into<String>) {
+        let msg = text.into();
+        let now = Instant::now();
+        self.toast_set_at = Some(now);
+        self.toast_until = Some(now + Duration::from_millis(2600));
+        if let Some(ref mut gl) = self.gl_state {
+            gl.renderer.set_toast_text(Some(&msg));
+            gl.window.request_redraw();
+        } else {
+            self.pending_toast = Some(msg);
+        }
+    }
+
+    fn toast_alpha(&self) -> f32 {
+        let (Some(set_at), Some(until)) = (self.toast_set_at, self.toast_until) else {
+            return 0.0;
+        };
+        let now = Instant::now();
+        if now >= until {
+            return 0.0;
+        }
+        let fade_in = (now.duration_since(set_at).as_secs_f32() / 0.16).clamp(0.0, 1.0);
+        let remain = until.saturating_duration_since(now).as_secs_f32();
+        let fade_out = (remain / 0.35).clamp(0.0, 1.0);
+        fade_in.min(fade_out)
+    }
+
+    fn use_profile(&mut self, index: usize) {
+        if self.profiles.is_empty() {
+            return;
+        }
+        self.selected = index % self.profiles.len();
+        let name = self.profiles[self.selected].name.clone();
+        let steps = self.profiles[self.selected].steps.clone();
+        if let Some(ref mut gl) = self.gl_state {
+            gl.renderer.chain = steps;
+            gl.renderer.reset_chain();
+        }
+        self.show_toast(name);
+    }
+
+    fn persist_selection(&self) {
+        let mut cfg = load_config();
+        cfg.profiles = self.profiles.clone();
+        cfg.selected = self.selected;
+        cfg.amount = self.strength;
+        let _ = save_config(&cfg);
+    }
+
+    fn map_point(&mut self, px: f64, py: f64) -> bool {
+        let src_sz = self.source_size();
+        if src_sz.is_empty() {
+            return false;
+        }
+        let Some(ref gl) = self.gl_state else {
+            return false;
+        };
+        let win_sz = gl.window.inner_size();
+        let canvas = Size2D::new(win_sz.width, win_sz.height);
+        let r = gl.renderer.physical_area(canvas, src_sz);
+        let ix = px.round() as i32;
+        let iy = py.round() as i32;
+        if !r.contains(ix, iy) || r.width <= 0 || r.height <= 0 {
+            return false;
+        }
+        self.last_mapped = (
+            ((ix - r.x) as i64 * src_sz.width as i64 / r.width as i64) as i32,
+            ((iy - r.y) as i64 * src_sz.height as i64 / r.height as i64) as i32,
+        );
+        true
+    }
+
+    fn process_ipc(&mut self, event_loop: &ActiveEventLoop) {
+        let mut cmds = Vec::new();
+        if let Some(ref rx) = self.ipc_rx {
+            while let Ok(cmd) = rx.try_recv() {
+                cmds.push(cmd);
+            }
+        }
+        for cmd in cmds {
+            match cmd {
+                ViewerCommand::ApplyProfile { index, profile } => {
+                    if index < self.profiles.len() {
+                        self.profiles[index] = profile;
+                    } else {
+                        self.profiles.push(profile);
+                    }
+                    self.paused_for_editor = false;
+                    self.use_profile(index.min(self.profiles.len() - 1));
+                    self.persist_selection();
+                }
+                ViewerCommand::SetStrength { strength } => {
+                    self.strength = strength.clamp(0, 100);
+                    if let Some(ref mut gl) = self.gl_state {
+                        gl.renderer.strength = self.strength;
+                        gl.window.request_redraw();
+                    }
+                    self.show_toast(format!("滤镜强度    {}%", self.strength));
+                }
+                ViewerCommand::SelectProfile { index } => {
+                    self.use_profile(index);
+                }
+                ViewerCommand::Resume => {
+                    self.paused_for_editor = false;
+                }
+                ViewerCommand::Close => {
+                    self.finish(event_loop);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn tick(&mut self, event_loop: &ActiveEventLoop) {
+        self.process_ipc(event_loop);
+
+        let now = Instant::now();
+        if let Some(close_at) = self.closing_at {
+            if now >= close_at {
+                self.finish(event_loop);
+                return;
+            }
+        }
+
+        // Update stats every 1s
+        let dt = now.duration_since(self.stats_at).as_secs_f64();
+        if dt >= 1.0 {
+            let src_sz = self.source_size();
+            let (dst_sz, using_gpu, rendered_now) = if let Some(ref gl) = self.gl_state {
+                let win_sz = gl.window.inner_size();
+                let area = gl
+                    .renderer
+                    .physical_area(Size2D::new(win_sz.width, win_sz.height), src_sz);
+                (
+                    Size2D::new(area.width.max(0) as u32, area.height.max(0) as u32),
+                    gl.renderer.using_gpu_capture(&self.shared),
+                    gl.renderer.rendered,
+                )
+            } else {
+                (Size2D::new(0, 0), false, 0)
+            };
+
+            let backend = if using_gpu {
+                "DMA-BUF"
+            } else if self.src.is_some() {
+                "CPU"
+            } else {
+                "图片"
+            };
+            let cap_fps = (self.captured as f64 / dt).round() as u32;
+            let ren_fps = ((rendered_now.saturating_sub(self.last_render)) as f64 / dt).round() as u32;
+            let swp_fps = (self.swaps as f64 / dt).round() as u32;
+            let line = format!(
+                "{backend}  ·  {}×{} → {}×{}  ·  采集 {cap_fps}  渲染 {ren_fps}  提交 {swp_fps} FPS",
+                src_sz.width, src_sz.height, dst_sz.width, dst_sz.height
+            );
+            if self.trace {
+                eprintln!("Sumi: {line}");
+            }
+            if self.show_hud {
+                if let Some(ref mut gl) = self.gl_state {
+                    gl.renderer.set_hud_text(Some(&line));
+                    gl.window.request_redraw();
+                }
+            }
+            emit_ipc(
+                self.spec.ipc,
+                &ViewerEvent::Stats {
+                    backend: backend.into(),
+                    src_w: src_sz.width,
+                    src_h: src_sz.height,
+                    dst_w: dst_sz.width,
+                    dst_h: dst_sz.height,
+                    capture_fps: cap_fps,
+                    render_fps: ren_fps,
+                    swap_fps: swp_fps,
+                },
+            );
+            self.last_render = rendered_now;
+            self.captured = 0;
+            self.swaps = 0;
+            self.stats_at = now;
+        }
+
+        // Request redraw while toast is fading
+        if self.toast_until.map(|u| now <= u + Duration::from_millis(50)).unwrap_or(false) {
+            if let Some(ref gl) = self.gl_state {
+                gl.window.request_redraw();
+            }
+        }
+
+        if self.paused_for_editor || now < self.next_due {
+            return;
+        }
+
+        let mut fallback_toast = false;
+        let mut fatal_err: Option<String> = None;
+        let mut had_gpu_fail = false;
+
+        if let Some(ref mut gl) = self.gl_state {
+            if let Some(err) = gl.renderer.error.take() {
+                if !gl.renderer.chain.is_empty() {
+                    gl.renderer.chain.clear();
+                    gl.renderer.reset_chain();
+                    emit_ipc(
+                        self.spec.ipc,
+                        &ViewerEvent::Error {
+                            message: format!("滤镜已暂停：{err}\n已回退到原图，按 F7 修改方案。"),
+                        },
+                    );
+                    fallback_toast = true;
+                } else {
+                    fatal_err = Some(err);
+                }
+            }
+            if gl.renderer.gpu_failed {
+                gl.renderer.gpu_failed = false;
+                had_gpu_fail = true;
+            }
+        }
+
+        if let Some(err) = fatal_err {
+            emit_ipc(self.spec.ipc, &ViewerEvent::Error { message: err });
+            self.finish(event_loop);
+            return;
+        }
+        if fallback_toast {
+            self.show_toast("滤镜已暂停并回退到原图 · 按 F7 修改");
+        }
+        if had_gpu_fail {
+            if let Some(ref mut s) = self.src {
+                s.dma_possible = false;
+            }
+            self.frame.clear();
+        }
+
+        let mut close_reason: Option<String> = None;
+        let mut need_redraw = false;
+        let mut waiting_toast = false;
+        let mut exited_empty = false;
+
+        if let Some(ref mut s) = self.src {
+            let mut force = now >= self.next_housekeeping;
+            if force {
+                self.next_housekeeping = now + Duration::from_secs(1);
+            }
+            if s.headless && now >= self.next_scan {
+                self.next_scan = now + Duration::from_millis(150);
+                if s.select_client() {
+                    force = true;
+                    self.frame.clear();
+                    self.shared = None;
+                    need_redraw = true;
+                }
+            }
+            if s.nested && force {
+                let mapped = if s.headless {
+                    s.win != 0
+                } else {
+                    s.has_mapped_client()
+                };
+                if mapped {
+                    self.empty_since = None;
+                } else {
+                    let start = *self.empty_since.get_or_insert(now);
+                    let elapsed = now.duration_since(start);
+                    if elapsed > Duration::from_secs(2) && !s.is_game_running() {
+                        exited_empty = true;
+                    } else if elapsed > Duration::from_secs(4) {
+                        waiting_toast = true;
+                    }
+                }
+            }
+
+            if !exited_empty {
+                match s.grab(&mut self.frame, force, &mut self.shared) {
+                    GrabResult::Updated => {
+                        self.captured += 1;
+                        self.had_image = true;
+                        let candidate = self.next_due + self.period;
+                        let min_next = now + self.period / 2;
+                        self.next_due = candidate.max(min_next);
+                        if let Some(ref mut gl) = self.gl_state {
+                            gl.renderer.mark_dirty();
+                        }
+                        need_redraw = true;
+                    }
+                    GrabResult::Closed(reason) => {
+                        close_reason = Some(reason);
+                    }
+                    GrabResult::Unchanged => {}
+                }
+            }
+        }
+
+        if exited_empty {
+            if !self.had_image {
+                let code = self.src.as_ref().and_then(|s| s.last_exit_code).unwrap_or(0);
+                emit_ipc(
+                    self.spec.ipc,
+                    &ViewerEvent::Error {
+                        message: format!(
+                            "游戏进程已退出（返回 {code}），虚拟显示器上没有可见窗口。"
+                        ),
+                    },
+                );
+            }
+            self.finish(event_loop);
+            return;
+        }
+        if waiting_toast {
+            self.show_toast("等待虚拟显示器中的游戏窗口  ·  F12 返回");
+        }
+        if let Some(reason) = close_reason {
+            self.show_toast(reason);
+            self.closing_at = Some(now + Duration::from_millis(700));
+        }
+        if need_redraw {
+            if let Some(ref gl) = self.gl_state {
+                gl.window.request_redraw();
+            }
+        }
+    }
+
+    fn handle_hotkey(&mut self, code: KeyCode, event_loop: &ActiveEventLoop) -> bool {
+        match code {
+            KeyCode::F1 => {
+                self.show_toast(
+                    "F2 左右对比（移动分界线）    F3 切换方案\nF4 / F5 调强度    F6 截图    F7 编辑    F8 帧率    F11 全屏    F12 返回",
+                );
+                true
+            }
+            KeyCode::F2 => {
+                self.compare = !self.compare;
+                if let Some(ref mut gl) = self.gl_state {
+                    gl.renderer.split = if self.compare { 0.5 } else { 0.0 };
+                    gl.window.request_redraw();
+                }
+                self.show_toast(if self.compare {
+                    "左侧原图    |    右侧滤镜    ·    F2 恢复点击"
+                } else {
+                    "已恢复游戏操作"
+                });
+                true
+            }
+            KeyCode::F3 => {
+                let next = (self.selected + 1) % self.profiles.len().max(1);
+                self.use_profile(next);
+                true
+            }
+            KeyCode::F4 | KeyCode::F5 => {
+                let delta = if code == KeyCode::F4 { -5 } else { 5 };
+                self.strength = (self.strength + delta).clamp(0, 100);
+                if let Some(ref mut gl) = self.gl_state {
+                    gl.renderer.strength = self.strength;
+                    gl.window.request_redraw();
+                }
+                self.show_toast(format!("滤镜强度    {}%", self.strength));
+                true
+            }
+            KeyCode::F6 => {
+                let msg = self.save_screenshot();
+                self.show_toast(msg);
+                true
+            }
+            KeyCode::F7 => {
+                if self.spec.ipc {
+                    self.paused_for_editor = true;
+                    if let Some(ref mut s) = self.src {
+                        s.release();
+                    }
+                    let src_sz = self.source_size();
+                    let src_sz = if src_sz.is_empty() {
+                        Size2D::new(1280, 720)
+                    } else {
+                        src_sz
+                    };
+                    let vp = self
+                        .gl_state
+                        .as_ref()
+                        .map(|g| {
+                            let sz = g.window.inner_size();
+                            Size2D::new(sz.width, sz.height)
+                        })
+                        .unwrap_or(Size2D::new(1920, 1080));
+                    if let Some(profile) = self.profiles.get(self.selected).cloned() {
+                        emit_ipc(
+                            true,
+                            &ViewerEvent::OpenEditor {
+                                profile_index: self.selected,
+                                profile,
+                                source_size: src_sz,
+                                viewport_size: vp,
+                            },
+                        );
+                    }
+                    self.show_toast("已在主窗口打开滤镜编排器 · 保存后即时生效");
+                } else {
+                    self.show_toast("独立 CLI 模式请在 Sumi 主界面编辑方案");
+                }
+                true
+            }
+            KeyCode::F8 => {
+                self.show_hud = !self.show_hud;
+                if self.show_hud {
+                    if let Some(ref mut gl) = self.gl_state {
+                        gl.renderer.set_hud_text(Some("正在统计帧率…"));
+                        gl.window.request_redraw();
+                    }
+                } else if let Some(ref gl) = self.gl_state {
+                    gl.window.request_redraw();
+                }
+                true
+            }
+            KeyCode::F11 => {
+                if let Some(ref gl) = self.gl_state {
+                    if gl.window.fullscreen().is_some() {
+                        gl.window.set_fullscreen(None);
+                    } else {
+                        gl.window
+                            .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                    }
+                }
+                true
+            }
+            KeyCode::F12 => {
+                self.finish(event_loop);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn save_screenshot(&self) -> String {
+        let Some(ref gl) = self.gl_state else {
+            return "截图失败".into();
+        };
+        let sz = gl.window.inner_size();
+        if sz.width == 0 || sz.height == 0 {
+            return "截图失败".into();
+        }
+        let dir = dirs::picture_dir().unwrap_or_else(|| PathBuf::from("."));
+        if std::fs::create_dir_all(&dir).is_err() {
+            return "截图失败".into();
+        }
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%3f");
+        let file = dir.join(format!("Sumi-{stamp}.png"));
+        let rgba = unsafe { gl.renderer.grab_framebuffer(Size2D::new(sz.width, sz.height)) };
+        match image::RgbaImage::from_raw(sz.width, sz.height, rgba) {
+            Some(img) if img.save(&file).is_ok() => format!("已保存  {}", file.display()),
+            _ => "截图失败".into(),
+        }
+    }
+
+    fn finish(&mut self, event_loop: &ActiveEventLoop) {
+        self.persist_selection();
+        if let Some(mut gl) = self.gl_state.take() {
+            unsafe {
+                let _ = gl.context.make_current(&gl.surface);
+                gl.renderer.cleanup();
+            }
+        }
+        self.src = None;
+        emit_ipc(
+            self.spec.ipc,
+            &ViewerEvent::Closed {
+                selected: self.selected,
+                strength: self.strength,
+            },
+        );
+        event_loop.exit();
+    }
+}
+
+fn keycode_to_x11_keysym(code: KeyCode) -> Option<u64> {
+    use KeyCode::*;
+    let sym = match code {
+        KeyA => 0x0061,
+        KeyB => 0x0062,
+        KeyC => 0x0063,
+        KeyD => 0x0064,
+        KeyE => 0x0065,
+        KeyF => 0x0066,
+        KeyG => 0x0067,
+        KeyH => 0x0068,
+        KeyI => 0x0069,
+        KeyJ => 0x006a,
+        KeyK => 0x006b,
+        KeyL => 0x006c,
+        KeyM => 0x006d,
+        KeyN => 0x006e,
+        KeyO => 0x006f,
+        KeyP => 0x0070,
+        KeyQ => 0x0071,
+        KeyR => 0x0072,
+        KeyS => 0x0073,
+        KeyT => 0x0074,
+        KeyU => 0x0075,
+        KeyV => 0x0076,
+        KeyW => 0x0077,
+        KeyX => 0x0078,
+        KeyY => 0x0079,
+        KeyZ => 0x007a,
+        Digit0 => 0x0030,
+        Digit1 => 0x0031,
+        Digit2 => 0x0032,
+        Digit3 => 0x0033,
+        Digit4 => 0x0034,
+        Digit5 => 0x0035,
+        Digit6 => 0x0036,
+        Digit7 => 0x0037,
+        Digit8 => 0x0038,
+        Digit9 => 0x0039,
+        Enter => 0xff0d,
+        Escape => 0xff1b,
+        Backspace => 0xff08,
+        Tab => 0xff09,
+        Space => 0x0020,
+        ShiftLeft => 0xffe1,
+        ShiftRight => 0xffe2,
+        ControlLeft => 0xffe3,
+        ControlRight => 0xffe4,
+        AltLeft => 0xffe9,
+        AltRight => 0xffea,
+        ArrowLeft => 0xff51,
+        ArrowUp => 0xff52,
+        ArrowRight => 0xff53,
+        ArrowDown => 0xff54,
+        PageUp => 0xff55,
+        PageDown => 0xff56,
+        Home => 0xff50,
+        End => 0xff57,
+        Insert => 0xff63,
+        Delete => 0xffff,
+        _ => return None,
+    };
+    Some(sym)
+}
+
+impl ApplicationHandler for ViewerApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gl_state.is_some() {
+            return;
+        }
+        let title = if self.src.as_ref().map(|s| s.headless).unwrap_or(false) {
+            "Sumi · 虚拟显示器"
+        } else {
+            "Sumi · 映窗"
+        };
+        let mut attrs = WindowAttributes::default()
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(1100.0, 680.0));
+        if self.spec.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+
+        let template = ConfigTemplateBuilder::new().with_alpha_size(8);
+        let display_builder = DisplayBuilder::new().with_window_attributes(Some(attrs));
+        let (window, gl_config) = match display_builder.build(event_loop, template, |configs| {
+            configs
+                .reduce(|accum, config| {
+                    if config.num_samples() < accum.num_samples() {
+                        config
+                    } else {
+                        accum
+                    }
+                })
+                .unwrap()
+        }) {
+            Ok((Some(w), c)) => (w, c),
+            Ok((None, _)) => {
+                self.startup_error = Some("无法创建 OpenGL 窗口".into());
+                event_loop.exit();
+                return;
+            }
+            Err(e) => {
+                self.startup_error = Some(format!("无法创建 OpenGL 窗口: {e}"));
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let raw_window_handle = window.window_handle().ok().map(|h| h.as_raw());
+        let gl_display = gl_config.display();
+        let context_attrs = ContextAttributesBuilder::new()
+            .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
+            .build(raw_window_handle);
+
+        let not_current = match unsafe { gl_display.create_context(&gl_config, &context_attrs) } {
+            Ok(c) => c,
+            Err(e) => {
+                self.startup_error = Some(format!("无法创建桌面 OpenGL 3.3 上下文: {e}"));
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let size = window.inner_size();
+        let surface_attrs = window
+            .build_surface_attributes(SurfaceAttributesBuilder::<WindowSurface>::new())
+            .unwrap();
+        let surface = match unsafe { gl_display.create_window_surface(&gl_config, &surface_attrs) }
+        {
+            Ok(s) => s,
+            Err(e) => {
+                self.startup_error = Some(format!("无法创建 OpenGL Surface: {e}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        let context = match not_current.make_current(&surface) {
+            Ok(c) => c,
+            Err(e) => {
+                self.startup_error = Some(format!("无法激活 OpenGL 上下文: {e}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
+
+        let gl = unsafe {
+            glow::Context::from_loader_function(|sym| {
+                if let Ok(cstr) = CString::new(sym) {
+                    gl_display.get_proc_address(cstr.as_c_str())
+                } else {
+                    std::ptr::null()
+                }
+            })
+        };
+
+        let mut renderer = match unsafe { Renderer::new(gl) } {
+            Ok(r) => r,
+            Err(e) => {
+                self.startup_error = Some(e);
+                event_loop.exit();
+                return;
+            }
+        };
+        if let Some(p) = self.profiles.get(self.selected) {
+            renderer.chain = p.steps.clone();
+        }
+        renderer.strength = self.strength;
+        renderer.reset_chain();
+
+        if size.width > 0 && size.height > 0 {
+            surface.resize(
+                &context,
+                NonZeroU32::new(size.width).unwrap(),
+                NonZeroU32::new(size.height).unwrap(),
+            );
+        }
+
+        self.gl_state = Some(GlState {
+            window,
+            surface,
+            context,
+            renderer,
+        });
+
+        emit_ipc(self.spec.ipc, &ViewerEvent::Started);
+
+        let welcome = if let Some(p) = self.profiles.get(self.selected) {
+            format!("{}    F1 帮助    F8 帧率    F11 全屏    F12 返回", p.name)
+        } else {
+            "F1 帮助    F8 帧率    F11 全屏    F12 返回".into()
+        };
+        self.show_toast(welcome);
+        if let Some(pending) = self.pending_toast.take() {
+            self.show_toast(pending);
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.tick(event_loop);
+        let wait_ms = if self.src.is_some() { 2 } else { 33 };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(wait_ms),
+        ));
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.finish(event_loop);
+            }
+            WindowEvent::Resized(new_size) => {
+                if let Some(ref mut gl) = self.gl_state {
+                    if let (Some(w), Some(h)) =
+                        (NonZeroU32::new(new_size.width), NonZeroU32::new(new_size.height))
+                    {
+                        gl.surface.resize(&gl.context, w, h);
+                        gl.window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::Focused(false) => {
+                if let Some(ref mut s) = self.src {
+                    s.release();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if !self.map_point(position.x, position.y) {
+                    return;
+                }
+                if self.compare {
+                    let src_w = self.source_size().width.max(1) as f32;
+                    let split = (self.last_mapped.0 as f32 / src_w).clamp(0.001, 0.999);
+                    if let Some(ref mut gl) = self.gl_state {
+                        gl.renderer.split = split;
+                        gl.window.request_redraw();
+                    }
+                } else if let Some(ref mut s) = self.src {
+                    s.mouse(self.last_mapped, 0, false);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let b = match button {
+                    MouseButton::Left => 1,
+                    MouseButton::Middle => 2,
+                    MouseButton::Right => 3,
+                    _ => 0,
+                };
+                if b == 0 {
+                    return;
+                }
+                let down = state == ElementState::Pressed;
+                if let Some(ref mut s) = self.src {
+                    let allow = if down {
+                        !self.compare
+                    } else {
+                        s.buttons.contains(&b)
+                    };
+                    if allow {
+                        s.mouse(self.last_mapped, b, down);
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.compare || self.src.is_none() {
+                    return;
+                }
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * 120.0,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+                };
+                self.wheel_accum += dy;
+                while self.wheel_accum.abs() >= 120.0 {
+                    let b = if self.wheel_accum > 0.0 { 4 } else { 5 };
+                    if let Some(ref mut s) = self.src {
+                        s.mouse(self.last_mapped, b, true);
+                        s.mouse(self.last_mapped, b, false);
+                    }
+                    self.wheel_accum += if self.wheel_accum > 0.0 { -120.0 } else { 120.0 };
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let down = event.state == ElementState::Pressed;
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    let is_hotkey = matches!(
+                        code,
+                        KeyCode::F1
+                            | KeyCode::F2
+                            | KeyCode::F3
+                            | KeyCode::F4
+                            | KeyCode::F5
+                            | KeyCode::F6
+                            | KeyCode::F7
+                            | KeyCode::F8
+                            | KeyCode::F11
+                            | KeyCode::F12
+                    );
+                    if is_hotkey {
+                        if down && !event.repeat {
+                            self.handle_hotkey(code, event_loop);
+                        }
+                        return;
+                    }
+                    if !event.repeat {
+                        if let Some(ref mut s) = self.src {
+                            let mut x11_code = 0u32;
+                            if let Some(sym) = keycode_to_x11_keysym(code) {
+                                unsafe {
+                                    x11_code = XKeysymToKeycode(s.display, sym) as u32;
+                                }
+                            }
+                            if x11_code == 0 {
+                                if let Some(sc) = event.physical_key.to_scancode() {
+                                    x11_code = sc + 8;
+                                }
+                            }
+                            if x11_code != 0 {
+                                s.key(x11_code, down);
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let alpha = self.toast_alpha();
+                let show_hud = self.show_hud;
+                if let Some(ref mut gl) = self.gl_state {
+                    let sz = gl.window.inner_size();
+                    let canvas = Size2D::new(sz.width, sz.height);
+                    unsafe {
+                        let _ = gl.context.make_current(&gl.surface);
+                        gl.renderer
+                            .paint(canvas, &self.frame, &mut self.shared, alpha, show_hud);
+                    }
+                    let _ = gl.surface.swap_buffers(&gl.context);
+                    if gl.renderer.rendered != self.last_swap {
+                        self.swaps += 1;
+                        self.last_swap = gl.renderer.rendered;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn run_viewer(spec: ViewerLaunchSpec) -> Result<(), String> {
+    let ipc_rx = if spec.ipc {
+        let (tx, rx) = mpsc::channel::<ViewerCommand>();
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(cmd) = serde_json::from_str::<ViewerCommand>(trimmed) {
+                    if tx.send(cmd).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Some(rx)
+    } else {
+        None
+    };
+
+    let mut app = ViewerApp::new(spec, ipc_rx)?;
+    let event_loop = EventLoop::new().map_err(|e| format!("无法初始化事件循环: {e}"))?;
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| format!("渲染窗口错误: {e}"))?;
+
+    if let Some(err) = app.startup_error {
+        emit_ipc(app.spec.ipc, &ViewerEvent::Error { message: err.clone() });
+        return Err(err);
+    }
+    Ok(())
+}

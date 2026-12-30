@@ -1,0 +1,23 @@
+#!/bin/bash
+# Execute the exact command supplied by Steam, including its chosen Proton.
+set -eu
+if (( $# == 0 )); then
+  printf '%s\n' 'Set Steam launch options to: sumi-steam %command%' >&2
+  exit 2
+fi
+export SUMI_ORIG_PATH="$PATH"
+export SUMI_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}"
+export SUMI_ORIG_LD_PRELOAD="${LD_PRELOAD-}"
+export SUMI_ORIG_QT_QPA_PLATFORM="${QT_QPA_PLATFORM-}"
+export SUMI_ORIG_VK_INSTANCE_LAYERS="${VK_INSTANCE_LAYERS-}"
+unset LD_PRELOAD LD_LIBRARY_PATH VK_INSTANCE_LAYERS
+export PATH="/usr/bin:/bin:$PATH"
+here=$(dirname -- "$(readlink -f -- "$0")")
+if [[ -x "$here/sumi" ]]; then
+  bin="$here/sumi"
+elif [[ -x "$here/src-tauri/target/release/sumi" ]]; then
+  bin="$here/src-tauri/target/release/sumi"
+else
+  bin="sumi"
+fi
+exec "$bin" --virtual "${SUMI_SIZE:-1920x1080}" -- "$@"

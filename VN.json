@@ -1,0 +1,13 @@
+{
+  "scalingModes": [
+    {
+      "name": "柔和修复 → 放大 → 适屏 → 锐化",
+      "effects": [
+        {"name":"Anime4K\\Anime4K_Restore_Soft_S"},
+        {"name":"Anime4K\\Anime4K_Upscale_S"},
+        {"name":"Lanczos","scalingType":1,"scale":{"x":1,"y":1},"parameters":{"ARStrength":0.5}},
+        {"name":"CAS\\CAS","parameters":{"sharpness":0.2}}
+      ]
+    }
+  ]
+}

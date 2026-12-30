@@ -1,0 +1,758 @@
+use crate::capture::CpuFrame;
+use crate::chain::{Size2D, Step, KIND_DENOISE};
+use crate::gpu::SharedFrame;
+use crate::osd::{OsdBitmap, OsdRenderer};
+use crate::shaders::{CNN, DISPLAY_SHADER, EFFECT_SHADER, HEADER, OSD_FRAGMENT, OSD_VERTEX, SHUFFLE, VERTEX};
+use glow::HasContext;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RectI {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl RectI {
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && py >= self.y && px < self.x + self.width && py < self.y + self.height
+    }
+}
+
+struct FboBuffer {
+    fbo: glow::Framebuffer,
+    tex: glow::Texture,
+    size: Size2D,
+    format: u32,
+}
+
+struct OsdTexture {
+    tex: glow::Texture,
+    width: u32,
+    height: u32,
+}
+
+pub struct Renderer {
+    gl: glow::Context,
+    programs: [Option<glow::Program>; 19],
+    osd_program: Option<glow::Program>,
+    buffers: Vec<FboBuffer>,
+    result_tex: Option<glow::Texture>,
+    target: Size2D,
+    final_size: Size2D,
+    bytes: i64,
+    limit: i32,
+    raw_tex: glow::Texture,
+    vao: glow::VertexArray,
+    imported_tex: Option<glow::Texture>,
+    bound: Option<SharedFrame>,
+    cpu_storage: Size2D,
+    allocated: Size2D,
+    dirty: bool,
+    rebuild: bool,
+
+    pub error: Option<String>,
+    pub gpu_failed: bool,
+    pub rendered: u64,
+    pub chain: Vec<Step>,
+    pub strength: i32,
+    pub split: f32,
+
+    osd: OsdRenderer,
+    toast_tex: Option<OsdTexture>,
+    hud_tex: Option<OsdTexture>,
+}
+
+impl Renderer {
+    pub unsafe fn new(gl: glow::Context) -> Result<Self, String> {
+        let limit = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE);
+        let vao = gl
+            .create_vertex_array()
+            .map_err(|e| format!("无法创建 VAO: {e}"))?;
+        let raw_tex = gl
+            .create_texture()
+            .map_err(|e| format!("无法创建纹理: {e}"))?;
+
+        Ok(Self {
+            gl,
+            programs: std::array::from_fn(|_| None),
+            osd_program: None,
+            buffers: Vec::new(),
+            result_tex: None,
+            target: Size2D::new(0, 0),
+            final_size: Size2D::new(0, 0),
+            bytes: 0,
+            limit,
+            raw_tex,
+            vao,
+            imported_tex: None,
+            bound: None,
+            cpu_storage: Size2D::new(0, 0),
+            allocated: Size2D::new(0, 0),
+            dirty: true,
+            rebuild: true,
+            error: None,
+            gpu_failed: false,
+            rendered: 0,
+            chain: Vec::new(),
+            strength: 100,
+            split: 0.0,
+            osd: OsdRenderer::new(),
+            toast_tex: None,
+            hud_tex: None,
+        })
+    }
+
+    pub fn using_gpu_capture(&self, shared: &Option<SharedFrame>) -> bool {
+        self.imported_tex.is_some() && shared.is_some()
+    }
+
+    pub fn reset_chain(&mut self) {
+        self.rebuild = true;
+        self.dirty = true;
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn set_toast_text(&mut self, text: Option<&str>) {
+        unsafe {
+            if let Some(old) = self.toast_tex.take() {
+                self.gl.delete_texture(old.tex);
+            }
+            if let Some(t) = text {
+                if let Some(bmp) = self.osd.render_pill(t, 16.0) {
+                    self.toast_tex = self.upload_osd(&bmp);
+                }
+            }
+        }
+    }
+
+    pub fn set_hud_text(&mut self, text: Option<&str>) {
+        unsafe {
+            if let Some(old) = self.hud_tex.take() {
+                self.gl.delete_texture(old.tex);
+            }
+            if let Some(t) = text {
+                if let Some(bmp) = self.osd.render_pill(t, 14.0) {
+                    self.hud_tex = self.upload_osd(&bmp);
+                }
+            }
+        }
+    }
+
+    unsafe fn upload_osd(&self, bmp: &OsdBitmap) -> Option<OsdTexture> {
+        let tex = self.gl.create_texture().ok()?;
+        self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::LINEAR as i32,
+        );
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::LINEAR as i32,
+        );
+        self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+        self.gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            bmp.width as i32,
+            bmp.height as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&bmp.rgba)),
+        );
+        Some(OsdTexture {
+            tex,
+            width: bmp.width,
+            height: bmp.height,
+        })
+    }
+
+    fn fits(&self, s: Size2D) -> bool {
+        !s.is_empty()
+            && (s.width as i32) <= self.limit
+            && (s.height as i32) <= self.limit
+            && (s.width as i64) * (s.height as i64) <= 33_554_432
+    }
+
+    unsafe fn get_buffer(
+        &mut self,
+        s: Size2D,
+        half: bool,
+        input: glow::Texture,
+        skip: glow::Texture,
+    ) -> Option<(glow::Framebuffer, glow::Texture, Size2D)> {
+        let format = if half { glow::RGBA16F } else { glow::RGBA8 };
+        for b in &self.buffers {
+            if b.size == s && b.format == format && b.tex != input && b.tex != skip {
+                return Some((b.fbo, b.tex, b.size));
+            }
+        }
+        self.bytes += (s.width as i64) * (s.height as i64) * if half { 8 } else { 4 };
+        if self.bytes > 768 * 1024 * 1024 || !self.fits(s) {
+            self.error = Some("滤镜链需要过大的纹理，请降低中间分辨率或减少放大次数".into());
+            return None;
+        }
+        let tex = match self.gl.create_texture() {
+            Ok(t) => t,
+            Err(_) => {
+                self.error = Some("无法分配滤镜纹理".into());
+                return None;
+            }
+        };
+        self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::LINEAR as i32,
+        );
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::LINEAR as i32,
+        );
+        let pixel_type = if half {
+            glow::HALF_FLOAT
+        } else {
+            glow::UNSIGNED_BYTE
+        };
+        self.gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            format as i32,
+            s.width as i32,
+            s.height as i32,
+            0,
+            glow::RGBA,
+            pixel_type,
+            glow::PixelUnpackData::Slice(None),
+        );
+
+        let fbo = match self.gl.create_framebuffer() {
+            Ok(f) => f,
+            Err(_) => {
+                self.gl.delete_texture(tex);
+                self.error = Some("无法创建帧缓冲".into());
+                return None;
+            }
+        };
+        self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        self.gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(tex),
+            0,
+        );
+        if self.gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.delete_framebuffer(fbo);
+            self.gl.delete_texture(tex);
+            self.error = Some("无法分配滤镜纹理".into());
+            return None;
+        }
+        self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+
+        self.buffers.push(FboBuffer {
+            fbo,
+            tex,
+            size: s,
+            format,
+        });
+        Some((fbo, tex, s))
+    }
+
+    unsafe fn clear_buffers(&mut self) {
+        for b in self.buffers.drain(..) {
+            self.gl.delete_framebuffer(b.fbo);
+            self.gl.delete_texture(b.tex);
+        }
+        self.bytes = 0;
+    }
+
+    unsafe fn compile_program(
+        &self,
+        vs_src: &str,
+        fs_src: &str,
+    ) -> Result<glow::Program, String> {
+        let program = self
+            .gl
+            .create_program()
+            .map_err(|e| format!("create_program: {e}"))?;
+        let vs = self
+            .gl
+            .create_shader(glow::VERTEX_SHADER)
+            .map_err(|e| format!("create_shader vs: {e}"))?;
+        self.gl.shader_source(vs, vs_src);
+        self.gl.compile_shader(vs);
+        if !self.gl.get_shader_compile_status(vs) {
+            let log = self.gl.get_shader_info_log(vs);
+            self.gl.delete_shader(vs);
+            self.gl.delete_program(program);
+            return Err(format!("Vertex shader compile error: {log}"));
+        }
+
+        let fs = self
+            .gl
+            .create_shader(glow::FRAGMENT_SHADER)
+            .map_err(|e| format!("create_shader fs: {e}"))?;
+        self.gl.shader_source(fs, fs_src);
+        self.gl.compile_shader(fs);
+        if !self.gl.get_shader_compile_status(fs) {
+            let log = self.gl.get_shader_info_log(fs);
+            self.gl.delete_shader(vs);
+            self.gl.delete_shader(fs);
+            self.gl.delete_program(program);
+            return Err(format!("Fragment shader compile error: {log}"));
+        }
+
+        self.gl.attach_shader(program, vs);
+        self.gl.attach_shader(program, fs);
+        self.gl.link_program(program);
+        self.gl.detach_shader(program, vs);
+        self.gl.detach_shader(program, fs);
+        self.gl.delete_shader(vs);
+        self.gl.delete_shader(fs);
+
+        if !self.gl.get_program_link_status(program) {
+            let log = self.gl.get_program_info_log(program);
+            self.gl.delete_program(program);
+            return Err(format!("Shader link error: {log}"));
+        }
+        Ok(program)
+    }
+
+    unsafe fn program(&mut self, i: usize) -> Option<glow::Program> {
+        if self.programs[i].is_none() {
+            let body = match i {
+                18 => DISPLAY_SHADER,
+                17 => EFFECT_SHADER,
+                16 => SHUFFLE,
+                _ => CNN[i],
+            };
+            let fs_src = format!("{HEADER}{body}");
+            match self.compile_program(VERTEX, &fs_src) {
+                Ok(p) => self.programs[i] = Some(p),
+                Err(e) => {
+                    eprintln!("Sumi shader error [{i}]: {e}");
+                    self.error = Some(e);
+                    return None;
+                }
+            }
+        }
+        let p = self.programs[i]?;
+        self.gl.use_program(Some(p));
+        if let Some(loc) = self.gl.get_uniform_location(p, "src") {
+            self.gl.uniform_1_i32(Some(&loc), 0);
+        }
+        if let Some(loc) = self.gl.get_uniform_location(p, "original") {
+            self.gl.uniform_1_i32(Some(&loc), 1);
+        }
+        Some(p)
+    }
+
+    unsafe fn osd_program(&mut self) -> Option<glow::Program> {
+        if self.osd_program.is_none() {
+            if let Ok(p) = self.compile_program(OSD_VERTEX, OSD_FRAGMENT) {
+                self.osd_program = Some(p);
+            }
+        }
+        self.osd_program
+    }
+
+    unsafe fn bind_image(&self, tex: glow::Texture) {
+        self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::LINEAR as i32,
+        );
+        self.gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::LINEAR as i32,
+        );
+    }
+
+    pub fn physical_area(&self, canvas: Size2D, source_size: Size2D) -> RectI {
+        if source_size.is_empty() || canvas.is_empty() {
+            return RectI::default();
+        }
+        let mut s = source_size;
+        let mut integer = false;
+        for step in &self.chain {
+            if step.enabled {
+                s = step.output(s, canvas);
+                if step.scalable() || step.kind <= KIND_DENOISE {
+                    integer = step.scalable() && step.scaling_type == 4;
+                }
+                if s.width > 32768 || s.height > 32768 {
+                    return RectI {
+                        x: 0,
+                        y: 0,
+                        width: canvas.width as i32,
+                        height: canvas.height as i32,
+                    };
+                }
+            }
+        }
+        if !integer || s.width > canvas.width || s.height > canvas.height {
+            let scale = (canvas.width as f64 / s.width as f64)
+                .min(canvas.height as f64 / s.height as f64);
+            s.width = (s.width as f64 * scale).round().max(1.0) as u32;
+            s.height = (s.height as f64 * scale).round().max(1.0) as u32;
+        }
+        RectI {
+            x: ((canvas.width as i32 - s.width as i32) / 2).max(0),
+            y: ((canvas.height as i32 - s.height as i32) / 2).max(0),
+            width: s.width as i32,
+            height: s.height as i32,
+        }
+    }
+
+    pub unsafe fn paint(
+        &mut self,
+        canvas: Size2D,
+        frame: &CpuFrame,
+        shared: &mut Option<SharedFrame>,
+        toast_alpha: f32,
+        show_hud: bool,
+    ) {
+        if self.error.is_some() {
+            return;
+        }
+        self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        self.gl
+            .viewport(0, 0, canvas.width as i32, canvas.height as i32);
+        self.gl.clear_color(0.018, 0.021, 0.032, 1.0);
+        self.gl.clear(glow::COLOR_BUFFER_BIT);
+
+        let src_size = shared
+            .as_ref()
+            .map(|g| g.size)
+            .unwrap_or_else(|| frame.size());
+        if src_size.is_empty() || canvas.is_empty() {
+            self.draw_osd(canvas, toast_alpha, show_hud);
+            return;
+        }
+
+        self.gl.bind_vertex_array(Some(self.vao));
+
+        if self.allocated != src_size {
+            self.allocated = src_size;
+            if !self.fits(self.allocated) {
+                self.error = Some("输入图像超出尺寸上限".into());
+                return;
+            }
+            self.reset_chain();
+        }
+
+        if canvas != self.target {
+            self.target = canvas;
+            self.reset_chain();
+        }
+
+        // Handle DMA-BUF rebind
+        let same_shared = match (&self.bound, &*shared) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_shared {
+            if let Some(t) = self.imported_tex.take() {
+                self.gl.delete_texture(t);
+            }
+            self.bound = None;
+            if let Some(ref gpu) = *shared {
+                self.gl.active_texture(glow::TEXTURE0);
+                if let Some(t) = gpu.import_texture(&self.gl) {
+                    self.imported_tex = Some(t);
+                    self.bound = Some(Arc::clone(gpu));
+                } else {
+                    eprintln!("Sumi: DMA-BUF import unavailable, falling back to XGetImage");
+                    *shared = None;
+                    self.gpu_failed = true;
+                    return;
+                }
+            }
+            self.dirty = true;
+        }
+
+        let input_tex = self.imported_tex.unwrap_or(self.raw_tex);
+
+        if self.dirty {
+            self.gl.active_texture(glow::TEXTURE0);
+            self.bind_image(input_tex);
+            if self.imported_tex.is_none() {
+                self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                if self.cpu_storage != self.allocated {
+                    self.gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA8 as i32,
+                        self.allocated.width as i32,
+                        self.allocated.height as i32,
+                        0,
+                        glow::BGRA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(None),
+                    );
+                    self.cpu_storage = self.allocated;
+                }
+                self.gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    self.allocated.width as i32,
+                    self.allocated.height as i32,
+                    glow::BGRA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&frame.bgra)),
+                );
+            }
+
+            let mut result = input_tex;
+            self.final_size = self.allocated;
+            if self.rebuild {
+                self.clear_buffers();
+                self.rebuild = false;
+            }
+
+            let chain_snapshot = self.chain.clone();
+            for s in &chain_snapshot {
+                if !s.enabled {
+                    continue;
+                }
+                let base = result;
+                let out = s.output(self.final_size, self.target);
+                let passes = if s.kind < 2 {
+                    5
+                } else if s.kind < 4 {
+                    4
+                } else {
+                    1
+                };
+                for i in 0..passes {
+                    let hidden = i + 1 < passes;
+                    let sz = if hidden { self.final_size } else { out };
+                    let Some((fbo, tex, bsize)) = self.get_buffer(sz, hidden, result, base) else {
+                        return;
+                    };
+                    self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                    self.gl
+                        .viewport(0, 0, bsize.width as i32, bsize.height as i32);
+                    self.gl.active_texture(glow::TEXTURE1);
+                    self.bind_image(base);
+                    self.gl.active_texture(glow::TEXTURE0);
+                    self.bind_image(result);
+
+                    let prog_idx = if s.kind >= 4 {
+                        17
+                    } else if i == 4 {
+                        16
+                    } else {
+                        s.kind * 4 + i
+                    };
+                    let Some(p) = self.program(prog_idx) else {
+                        return;
+                    };
+                    if let Some(loc) = self.gl.get_uniform_location(p, "strength") {
+                        self.gl.uniform_1_f32(Some(&loc), 1.0);
+                    }
+                    if let Some(loc) = self.gl.get_uniform_location(p, "mode") {
+                        self.gl.uniform_1_i32(Some(&loc), s.kind as i32);
+                    }
+                    for spec in s.specs() {
+                        if let Some(loc) = self.gl.get_uniform_location(p, spec.key) {
+                            self.gl.uniform_1_f32(Some(&loc), s.val(spec) as f32);
+                        }
+                    }
+                    self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                    result = tex;
+                }
+                self.final_size = out;
+            }
+            self.result_tex = Some(result);
+            self.dirty = false;
+            self.rendered += 1;
+        }
+
+        let Some(result_tex) = self.result_tex else {
+            return;
+        };
+
+        self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        self.gl.active_texture(glow::TEXTURE1);
+        self.bind_image(input_tex);
+        self.gl.active_texture(glow::TEXTURE0);
+        self.bind_image(result_tex);
+
+        let r = self.physical_area(canvas, src_size);
+        self.gl.viewport(
+            r.x,
+            canvas.height as i32 - r.y - r.height,
+            r.width,
+            r.height,
+        );
+        let Some(p) = self.program(18) else {
+            return;
+        };
+        if let Some(loc) = self.gl.get_uniform_location(p, "strength") {
+            self.gl.uniform_1_f32(Some(&loc), self.strength as f32 / 100.0);
+        }
+        if let Some(loc) = self.gl.get_uniform_location(p, "split") {
+            self.gl.uniform_1_f32(Some(&loc), self.split);
+        }
+        self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        self.gl.use_program(None);
+        self.gl.bind_vertex_array(None);
+
+        self.draw_osd(canvas, toast_alpha, show_hud);
+    }
+
+    unsafe fn draw_osd(&mut self, canvas: Size2D, toast_alpha: f32, show_hud: bool) {
+        if toast_alpha <= 0.01 && !show_hud {
+            return;
+        }
+        let Some(prog) = self.osd_program() else {
+            return;
+        };
+        self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        self.gl
+            .viewport(0, 0, canvas.width as i32, canvas.height as i32);
+        self.gl.enable(glow::BLEND);
+        self.gl
+            .blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        self.gl.bind_vertex_array(Some(self.vao));
+        self.gl.use_program(Some(prog));
+        self.gl.active_texture(glow::TEXTURE0);
+        if let Some(loc) = self.gl.get_uniform_location(prog, "osdTex") {
+            self.gl.uniform_1_i32(Some(&loc), 0);
+        }
+        if let Some(loc) = self.gl.get_uniform_location(prog, "viewport") {
+            self.gl
+                .uniform_2_f32(Some(&loc), canvas.width as f32, canvas.height as f32);
+        }
+
+        if toast_alpha > 0.01 {
+            if let Some(ref t) = self.toast_tex {
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(t.tex));
+                if let Some(loc) = self.gl.get_uniform_location(prog, "rect") {
+                    self.gl
+                        .uniform_4_f32(Some(&loc), 20.0, 20.0, t.width as f32, t.height as f32);
+                }
+                if let Some(loc) = self.gl.get_uniform_location(prog, "alpha") {
+                    self.gl.uniform_1_f32(Some(&loc), toast_alpha);
+                }
+                self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
+        }
+
+        if show_hud {
+            if let Some(ref h) = self.hud_tex {
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(h.tex));
+                let y = (canvas.height as f32 - h.height as f32 - 20.0).max(0.0);
+                if let Some(loc) = self.gl.get_uniform_location(prog, "rect") {
+                    self.gl
+                        .uniform_4_f32(Some(&loc), 20.0, y, h.width as f32, h.height as f32);
+                }
+                if let Some(loc) = self.gl.get_uniform_location(prog, "alpha") {
+                    self.gl.uniform_1_f32(Some(&loc), 0.96);
+                }
+                self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
+        }
+
+        self.gl.use_program(None);
+        self.gl.bind_vertex_array(None);
+        self.gl.disable(glow::BLEND);
+    }
+
+    pub unsafe fn grab_framebuffer(&self, canvas: Size2D) -> Vec<u8> {
+        let w = canvas.width as usize;
+        let h = canvas.height as usize;
+        let mut raw = vec![0u8; w * h * 4];
+        self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        self.gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+        self.gl.read_pixels(
+            0,
+            0,
+            canvas.width as i32,
+            canvas.height as i32,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(&mut raw)),
+        );
+        // Flip vertically (OpenGL bottom-left -> top-left)
+        let row_bytes = w * 4;
+        let mut flipped = vec![0u8; raw.len()];
+        for y in 0..h {
+            let src_start = (h - 1 - y) * row_bytes;
+            let dst_start = y * row_bytes;
+            flipped[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&raw[src_start..src_start + row_bytes]);
+        }
+        flipped
+    }
+
+    pub unsafe fn cleanup(&mut self) {
+        for p in &mut self.programs {
+            if let Some(prog) = p.take() {
+                self.gl.delete_program(prog);
+            }
+        }
+        if let Some(p) = self.osd_program.take() {
+            self.gl.delete_program(p);
+        }
+        self.clear_buffers();
+        if let Some(t) = self.imported_tex.take() {
+            self.gl.delete_texture(t);
+        }
+        if let Some(t) = self.toast_tex.take() {
+            self.gl.delete_texture(t.tex);
+        }
+        if let Some(t) = self.hud_tex.take() {
+            self.gl.delete_texture(t.tex);
+        }
+        self.gl.delete_vertex_array(self.vao);
+        self.gl.delete_texture(self.raw_tex);
+    }
+}

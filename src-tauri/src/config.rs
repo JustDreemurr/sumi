@@ -1,0 +1,143 @@
+use crate::chain::{default_profiles, parse_magpie_profiles, Profile, Step, KIND_BILINEAR, KIND_UPSCALE};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub profiles: Vec<Profile>,
+    pub selected: usize,
+    pub amount: i32,
+    pub fps_index: usize,
+    pub full: bool,
+    pub virtual_size: String,
+    pub virtual_gpu: bool,
+    pub steam_id: String,
+    pub display_migration: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            profiles: default_profiles(),
+            selected: 0,
+            amount: 100,
+            fps_index: 4, // 120 FPS
+            full: true,
+            virtual_size: "1920x1080".into(),
+            virtual_gpu: which_exists("gamescope"),
+            steam_id: "412830".into(),
+            display_migration: true,
+        }
+    }
+}
+
+pub fn which_exists(bin: &str) -> bool {
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn config_path() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("Sumi").join("config.json")
+}
+
+pub fn load_config() -> AppConfig {
+    let path = config_path();
+    let mut cfg: AppConfig = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_else(|| {
+            // Try importing profiles from legacy Qt ~/.config/Sumi/Sumi.conf if present
+            let mut c = AppConfig::default();
+            if let Some(legacy_profiles) = try_read_legacy_qt_profiles() {
+                if !legacy_profiles.is_empty() {
+                    c.profiles = legacy_profiles;
+                }
+            }
+            c
+        });
+
+    if cfg.profiles.is_empty() {
+        cfg.profiles = default_profiles();
+    }
+    if cfg.selected >= cfg.profiles.len() {
+        cfg.selected = 0;
+    }
+    cfg.amount = cfg.amount.clamp(0, 100);
+    if cfg.fps_index > 6 {
+        cfg.fps_index = 4;
+    }
+
+    // Legacy 4K Steins;Gate profile auto-migration parity
+    if !cfg.display_migration {
+        let mut legacy = Step::new(KIND_BILINEAR);
+        legacy.scaling_type = 2;
+        legacy.x = 1920.0;
+        legacy.y = 1080.0;
+        let old = Profile {
+            name: "Steins;Gate · 4K 输入 · 还原尺寸后放大".into(),
+            steps: vec![legacy, Step::new(KIND_UPSCALE)],
+        };
+        if cfg.profiles.get(cfg.selected).map(Profile::to_magpie_json)
+            == Some(old.to_magpie_json())
+        {
+            let normal = default_profiles().remove(0);
+            if let Some(idx) = cfg
+                .profiles
+                .iter()
+                .position(|p| p.to_magpie_json() == normal.to_magpie_json())
+            {
+                cfg.selected = idx;
+            } else {
+                cfg.profiles.push(normal);
+                cfg.selected = cfg.profiles.len() - 1;
+            }
+        }
+        cfg.display_migration = true;
+    }
+
+    cfg
+}
+
+pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let data = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn try_read_legacy_qt_profiles() -> Option<Vec<Profile>> {
+    let qt_path = dirs::config_dir()?.join("Sumi").join("Sumi.conf");
+    let content = fs::read_to_string(qt_path).ok()?;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("profiles=") {
+            // Qt QSettings may store @ByteArray(...) or raw escaped JSON
+            let cleaned = rest
+                .trim()
+                .trim_start_matches("@ByteArray(")
+                .trim_end_matches(')')
+                .replace("\\n", "\n")
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\");
+            let (ps, _) = parse_magpie_profiles(&cleaned);
+            if !ps.is_empty() {
+                return Some(ps);
+            }
+        }
+    }
+    None
+}
