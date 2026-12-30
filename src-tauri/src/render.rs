@@ -102,6 +102,7 @@ pub struct Renderer {
     pub split: f32,
 
     osd: OsdRenderer,
+    help_tex: Option<OsdTexture>,
     toast_tex: Option<OsdTexture>,
     hud_tex: Option<OsdTexture>,
 }
@@ -189,6 +190,7 @@ impl Renderer {
             strength: 100,
             split: 0.0,
             osd: OsdRenderer::new(),
+            help_tex: None,
             toast_tex: None,
             hud_tex: None,
         })
@@ -256,23 +258,24 @@ impl Renderer {
                 self.gl.delete_texture(old.tex);
             }
             if let Some(t) = text {
-                if let Some(bmp) = self.osd.render_pill(t, 16.0) {
+                if let Some(bmp) = self.osd.render_notice(t) {
                     self.toast_tex = self.upload_osd(&bmp);
                 }
             }
         }
     }
 
-    pub fn set_hud_text(&mut self, text: Option<&str>) {
-        unsafe {
-            if let Some(old) = self.hud_tex.take() {
-                self.gl.delete_texture(old.tex);
-            }
-            if let Some(t) = text {
-                if let Some(bmp) = self.osd.render_pill(t, 14.0) {
-                    self.hud_tex = self.upload_osd(&bmp);
-                }
-            }
+    pub fn toggle_help(&mut self) {
+        if self.help_tex.is_some() {
+            self.close_help();
+        } else if let Some(bmp) = self.osd.render_help() {
+            self.help_tex = unsafe { self.upload_osd(&bmp) };
+        }
+    }
+
+    pub fn close_help(&mut self) {
+        if let Some(old) = self.help_tex.take() {
+            unsafe { self.gl.delete_texture(old.tex) };
         }
     }
 
@@ -1022,7 +1025,7 @@ impl Renderer {
         show_hud: bool,
         hud_corner: HudCorner,
     ) {
-        if toast_alpha <= 0.01 && !show_hud {
+        if toast_alpha <= 0.01 && !show_hud && self.help_tex.is_none() {
             return;
         }
         let Some(prog) = self.osd_program() else {
@@ -1045,55 +1048,56 @@ impl Renderer {
                 .uniform_2_f32(Some(&loc), canvas.width as f32, canvas.height as f32);
         }
 
-        if toast_alpha > 0.01 {
-            if let Some(ref t) = self.toast_tex {
-                self.gl.bind_texture(glow::TEXTURE_2D, Some(t.tex));
-                if let Some(loc) = self.gl.get_uniform_location(prog, "rect") {
-                    self.gl
-                        .uniform_4_f32(Some(&loc), 20.0, 20.0, t.width as f32, t.height as f32);
+        let cw = canvas.width as f32;
+        let ch = canvas.height as f32;
+        let margin = 16.0_f32.min(cw.min(ch) * 0.05);
+        let draw = |t: &OsdTexture, alpha: f32, corner: Option<HudCorner>, center: bool| {
+            let tw = t.width as f32;
+            let th = t.height as f32;
+            let scale = (ch / 1440.)
+                .clamp(1., 1.5)
+                .min((cw - 2. * margin) / tw)
+                .min((ch - 2. * margin) / th);
+            let (w, h) = ((tw * scale).round(), (th * scale).round());
+            let (x, y) = match corner {
+                Some(HudCorner::TopLeft) => (margin, margin),
+                Some(HudCorner::TopRight) => (cw - w - margin, margin),
+                Some(HudCorner::BottomLeft) => (margin, ch - h - margin),
+                Some(HudCorner::BottomRight) => (cw - w - margin, ch - h - margin),
+                None if center => ((cw - w) / 2., (ch - h) / 2.),
+                None => (
+                    (cw - w) / 2.,
+                    if show_hud && matches!(hud_corner, HudCorner::TopLeft | HudCorner::TopRight) {
+                        ch - h - margin
+                    } else {
+                        margin
+                    },
+                ),
+            };
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(t.tex));
+            self.gl.uniform_4_f32(
+                self.gl.get_uniform_location(prog, "rect").as_ref(),
+                x.round(),
+                y.round(),
+                w,
+                h,
+            );
+            self.gl
+                .uniform_1_f32(self.gl.get_uniform_location(prog, "alpha").as_ref(), alpha);
+            self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        };
+        if let Some(t) = &self.help_tex {
+            draw(t, 1., None, true);
+        } else {
+            if show_hud {
+                if let Some(h) = &self.hud_tex {
+                    draw(h, 1., Some(hud_corner), false);
                 }
-                if let Some(loc) = self.gl.get_uniform_location(prog, "alpha") {
-                    self.gl.uniform_1_f32(Some(&loc), toast_alpha);
-                }
-                self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
-        }
-
-        if show_hud {
-            if let Some(ref h) = self.hud_tex {
-                self.gl.bind_texture(glow::TEXTURE_2D, Some(h.tex));
-                let margin = 18.0f32;
-                let toast_offset = if toast_alpha > 0.01 {
-                    self.toast_tex
-                        .as_ref()
-                        .map(|t| t.height as f32 + 12.0)
-                        .unwrap_or(0.0)
-                } else {
-                    0.0
-                };
-                let (x, y) = match hud_corner {
-                    HudCorner::TopLeft => (margin, margin + toast_offset),
-                    HudCorner::TopRight => (
-                        (canvas.width as f32 - h.width as f32 - margin).max(margin),
-                        margin,
-                    ),
-                    HudCorner::BottomLeft => (
-                        margin,
-                        (canvas.height as f32 - h.height as f32 - margin).max(margin),
-                    ),
-                    HudCorner::BottomRight => (
-                        (canvas.width as f32 - h.width as f32 - margin).max(margin),
-                        (canvas.height as f32 - h.height as f32 - margin).max(margin),
-                    ),
-                };
-                if let Some(loc) = self.gl.get_uniform_location(prog, "rect") {
-                    self.gl
-                        .uniform_4_f32(Some(&loc), x, y, h.width as f32, h.height as f32);
+            if toast_alpha > 0.01 {
+                if let Some(t) = &self.toast_tex {
+                    draw(t, toast_alpha, None, false);
                 }
-                if let Some(loc) = self.gl.get_uniform_location(prog, "alpha") {
-                    self.gl.uniform_1_f32(Some(&loc), 0.96);
-                }
-                self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
         }
 
@@ -1144,6 +1148,7 @@ impl Renderer {
         self.clear_buffers();
         self.gl.delete_framebuffer(self.mrt_fbo);
         self.clear_imports();
+        self.close_help();
         if let Some(t) = self.toast_tex.take() {
             self.gl.delete_texture(t.tex);
         }

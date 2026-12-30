@@ -778,11 +778,18 @@ impl ViewerApp {
     }
 
     fn handle_hotkey(&mut self, code: KeyCode, event_loop: &ActiveEventLoop) -> bool {
+        if code != KeyCode::F1 {
+            if let Some(gl) = &mut self.gl_state {
+                gl.renderer.close_help();
+            }
+        }
         match code {
             KeyCode::F1 => {
-                self.show_toast(
-                    "F2 左右对比    F3 切换方案    F4 / F5 调强度    F6 截图\nF7 编辑    F8 帧率    F9 切换直通/缩放    F11 全屏    F12 返回",
-                );
+                self.toast_until = None;
+                if let Some(gl) = &mut self.gl_state {
+                    gl.renderer.toggle_help();
+                    gl.window.request_redraw();
+                }
                 true
             }
             KeyCode::F2 => {
@@ -1193,9 +1200,9 @@ impl ApplicationHandler for ViewerApp {
         let welcome = if self.in_launcher_mode {
             "等待启动器或游戏窗口  ·  启动器自动原样直通  ·  F9 手动切换缩放".into()
         } else if let Some(p) = self.profiles.get(self.selected) {
-            format!("{}    F1 帮助    F8 帧率    F9 直通    F11 全屏    F12 返回", p.name)
+            format!("{}  ·  F1 查看快捷键", p.name)
         } else {
-            "F1 帮助    F8 帧率    F9 直通    F11 全屏    F12 返回".into()
+            "F1 查看快捷键".into()
         };
         self.show_toast(welcome);
         if let Some(pending) = self.pending_toast.take() {
