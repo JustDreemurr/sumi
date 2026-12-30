@@ -2,8 +2,12 @@ use fontdue::{Font, FontSettings};
 use std::path::PathBuf;
 use std::process::Command;
 
+const HUD_W: u32 = 316;
+const HUD_H: u32 = 114;
+
 pub struct OsdRenderer {
     font: Option<Font>,
+    hud_bg: Vec<u8>,
 }
 
 pub struct OsdBitmap {
@@ -18,6 +22,7 @@ pub struct PerfHudData<'a> {
     pub swap_fps: u32,
     pub one_pct_low_fps: u32,
     pub frametime_ms: f32,
+    pub render_ms: f32,
     pub backend: &'a str,
     pub stage_label: &'a str,
     pub src_w: u32,
@@ -30,8 +35,33 @@ pub struct PerfHudData<'a> {
 
 impl OsdRenderer {
     pub fn new() -> Self {
+        let mut hud_bg = vec![0u8; (HUD_W * HUD_H * 4) as usize];
+        draw_rounded_card(
+            &mut hud_bg,
+            HUD_W,
+            HUD_H,
+            12.0,
+            [10, 12, 16, 218],
+            [255, 255, 255, 42],
+        );
+        // Pre-bake sparkline well & 16.6ms midpoint guide line
+        let gx: i32 = 14;
+        let gy: i32 = 46;
+        let gw: i32 = HUD_W as i32 - 28;
+        let gh: i32 = 28;
+        for y in gy..gy + gh {
+            for x in gx..gx + gw {
+                blend_px(&mut hud_bg, HUD_W, HUD_H, x, y, 255, 255, 255, 10);
+            }
+        }
+        let mid_y = gy + gh / 2;
+        for x in (gx..gx + gw).step_by(4) {
+            blend_px(&mut hud_bg, HUD_W, HUD_H, x, mid_y, 255, 255, 255, 28);
+            blend_px(&mut hud_bg, HUD_W, HUD_H, x + 1, mid_y, 255, 255, 255, 28);
+        }
         Self {
             font: load_system_font(),
+            hud_bg,
         }
     }
 
@@ -94,29 +124,20 @@ impl OsdRenderer {
 
     pub fn render_perf_hud(&self, data: &PerfHudData<'_>) -> Option<OsdBitmap> {
         let font = self.font.as_ref()?;
-        let width: u32 = 316;
-        let height: u32 = 114;
-        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let width: u32 = HUD_W;
+        let height: u32 = HUD_H;
+        let mut rgba = self.hud_bg.clone();
 
-        // Accent color based on frametime / FPS stability
+        // Accent color based on active frametime / FPS stability
         let accent: [u8; 3] = if data.render_fps == 0 {
             [148, 163, 184] // slate idle
-        } else if data.frametime_ms <= 18.0 {
+        } else if data.frametime_ms <= 18.5 {
             [134, 239, 172] // emerald smooth
         } else if data.frametime_ms <= 34.0 {
             [251, 191, 36] // amber
         } else {
             [248, 113, 113] // rose lag
         };
-
-        draw_rounded_card(
-            &mut rgba,
-            width,
-            height,
-            12.0,
-            [10, 12, 16, 218],
-            [255, 255, 255, 42],
-        );
 
         // Top subtle accent bar (3px left pill)
         for y in 14..38 {
@@ -140,13 +161,19 @@ impl OsdRenderer {
             [156, 168, 184],
         );
 
-        // Row 1 Right: Frametime + 1% Low
+        // Row 1 Right: Active frame interval (or render cost) + 1% Low
         let ms_str = if data.frametime_ms > 0.0 {
             format!("{:.1} ms", data.frametime_ms)
+        } else if data.render_ms > 0.0 {
+            format!("渲染 {:.1} ms", data.render_ms)
         } else {
-            "-- ms".into()
+            "静止帧".into()
         };
-        let low_str = format!("1% {:>2}", data.one_pct_low_fps);
+        let low_str = if data.render_ms > 0.0 {
+            format!("GPU {:.1}ms · 1% {:>2}", data.render_ms, data.one_pct_low_fps)
+        } else {
+            format!("1% {:>2}", data.one_pct_low_fps)
+        };
         let ms_w = measure_text(font, 13.5, &ms_str);
         draw_text(
             font,
@@ -159,7 +186,7 @@ impl OsdRenderer {
             &ms_str,
             [236, 242, 248],
         );
-        let low_w = measure_text(font, 11.0, &low_str);
+        let low_w = measure_text(font, 10.5, &low_str);
         draw_text(
             font,
             &mut rgba,
@@ -167,29 +194,16 @@ impl OsdRenderer {
             height,
             width as i32 - 14 - low_w,
             38,
-            11.0,
+            10.5,
             &low_str,
             [148, 163, 184],
         );
 
-        // Row 2: Frametime Sparkline Box
+        // Row 2: Frametime Sparkline Box (background & guide line pre-baked in hud_bg)
         let gx: i32 = 14;
         let gy: i32 = 46;
         let gw: i32 = width as i32 - 28;
         let gh: i32 = 28;
-
-        // Sparkline dark well
-        for y in gy..gy + gh {
-            for x in gx..gx + gw {
-                blend_px(&mut rgba, width, height, x, y, 255, 255, 255, 10);
-            }
-        }
-        // Subtle 16.6ms (60 FPS) midpoint reference dashed line
-        let mid_y = gy + gh / 2;
-        for x in (gx..gx + gw).step_by(4) {
-            blend_px(&mut rgba, width, height, x, mid_y, 255, 255, 255, 28);
-            blend_px(&mut rgba, width, height, x + 1, mid_y, 255, 255, 255, 28);
-        }
 
         if !data.frametimes_ms.is_empty() {
             let max_ms: f32 = 35.0;

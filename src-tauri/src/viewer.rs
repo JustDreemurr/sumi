@@ -186,17 +186,17 @@ struct ViewerApp {
     next_scan: Instant,
     stats_at: Instant,
     hud_at: Instant,
+    toast_redraw_at: Instant,
     last_frame_at: Option<Instant>,
-    frametimes: VecDeque<f32>,
-    cached_cap_fps: u32,
-    cached_ren_fps: u32,
-    cached_swp_fps: u32,
+    last_active_at: Option<Instant>,
+    frame_intervals: VecDeque<(Instant, f32)>,
+    capture_times: VecDeque<Instant>,
+    render_times: VecDeque<Instant>,
+    swap_times: VecDeque<Instant>,
+    render_ms_ema: f32,
     empty_since: Option<Instant>,
     had_image: bool,
-    captured: u64,
-    swaps: u64,
-    last_render: u64,
-    last_swap: u64,
+    last_rendered_count: u64,
     trace: bool,
 
     toast_until: Option<Instant>,
@@ -294,17 +294,17 @@ impl ViewerApp {
             next_scan: now,
             stats_at: now,
             hud_at: now,
+            toast_redraw_at: now,
             last_frame_at: None,
-            frametimes: VecDeque::with_capacity(64),
-            cached_cap_fps: 0,
-            cached_ren_fps: 0,
-            cached_swp_fps: 0,
+            last_active_at: None,
+            frame_intervals: VecDeque::with_capacity(128),
+            capture_times: VecDeque::with_capacity(256),
+            render_times: VecDeque::with_capacity(256),
+            swap_times: VecDeque::with_capacity(256),
+            render_ms_ema: 0.0,
             empty_since: None,
             had_image: false,
-            captured: 0,
-            swaps: 0,
-            last_render: 0,
-            last_swap: 0,
+            last_rendered_count: 0,
             trace: std::env::var_os("SUMI_STATS").is_some(),
             toast_until: None,
             toast_set_at: None,
@@ -445,12 +445,36 @@ impl ViewerApp {
             }
         }
 
-        // Update stats every 1s & refresh sparkline HUD at 4 Hz (250 ms)
+        // Prune sliding 1s FPS windows and 2s frametime window, update IPC (1 Hz) & HUD (4 Hz)
         let dt = now.duration_since(self.stats_at).as_secs_f64();
         let hud_due = self.show_hud && now.duration_since(self.hud_at) >= Duration::from_millis(250);
         if dt >= 1.0 || hud_due {
+            let cutoff_1s = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+            let cutoff_2s = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
+            while self.capture_times.front().map(|&t| t < cutoff_1s).unwrap_or(false) {
+                self.capture_times.pop_front();
+            }
+            while self.render_times.front().map(|&t| t < cutoff_1s).unwrap_or(false) {
+                self.render_times.pop_front();
+            }
+            while self.swap_times.front().map(|&t| t < cutoff_1s).unwrap_or(false) {
+                self.swap_times.pop_front();
+            }
+            while self
+                .frame_intervals
+                .front()
+                .map(|&(t, _)| t < cutoff_2s)
+                .unwrap_or(false)
+            {
+                self.frame_intervals.pop_front();
+            }
+
+            let cap_fps = self.capture_times.len() as u32;
+            let ren_fps = self.render_times.len() as u32;
+            let swp_fps = self.swap_times.len() as u32;
+
             let src_sz = self.source_size();
-            let (dst_sz, using_gpu, rendered_now) = if let Some(ref gl) = self.gl_state {
+            let (dst_sz, using_gpu) = if let Some(ref gl) = self.gl_state {
                 let win_sz = gl.window.inner_size();
                 let area = gl
                     .renderer
@@ -458,36 +482,26 @@ impl ViewerApp {
                 (
                     Size2D::new(area.width.max(0) as u32, area.height.max(0) as u32),
                     gl.renderer.using_gpu_capture(&self.shared),
-                    gl.renderer.rendered,
                 )
             } else {
-                (Size2D::new(0, 0), false, 0)
+                (Size2D::new(0, 0), false)
             };
 
-            let backend = if using_gpu {
-                "DMA-BUF"
-            } else if self.src.is_some() {
-                "CPU"
+            let backend = if let Some(ref s) = self.src {
+                s.backend_label(using_gpu)
             } else {
                 "图片"
             };
 
             if dt >= 1.0 {
-                self.cached_cap_fps = (self.captured as f64 / dt).round() as u32;
-                self.cached_ren_fps =
-                    ((rendered_now.saturating_sub(self.last_render)) as f64 / dt).round() as u32;
-                self.cached_swp_fps = (self.swaps as f64 / dt).round() as u32;
-
                 if self.trace {
                     let line = format!(
-                        "{backend}  ·  {}×{} → {}×{}  ·  采集 {}  渲染 {}  提交 {} FPS",
+                        "{backend}  ·  {}×{} → {}×{}  ·  采集 {cap_fps}  渲染 {ren_fps}  提交 {swp_fps} FPS  (耗时 {:.1} ms)",
                         src_sz.width,
                         src_sz.height,
                         dst_sz.width,
                         dst_sz.height,
-                        self.cached_cap_fps,
-                        self.cached_ren_fps,
-                        self.cached_swp_fps
+                        self.render_ms_ema,
                     );
                     eprintln!("Sumi: {line}");
                 }
@@ -499,26 +513,29 @@ impl ViewerApp {
                         src_h: src_sz.height,
                         dst_w: dst_sz.width,
                         dst_h: dst_sz.height,
-                        capture_fps: self.cached_cap_fps,
-                        render_fps: self.cached_ren_fps,
-                        swap_fps: self.cached_swp_fps,
+                        capture_fps: cap_fps,
+                        render_fps: ren_fps,
+                        swap_fps: swp_fps,
                     },
                 );
-                self.last_render = rendered_now;
-                self.captured = 0;
-                self.swaps = 0;
                 self.stats_at = now;
             }
 
             if self.show_hud && (hud_due || dt >= 1.0) {
-                let samples: Vec<f32> = self.frametimes.iter().copied().collect();
-                let (avg_ms, low_fps) = compute_frametime_stats(&samples);
-                let live_fps = if avg_ms > 0.1 && self.cached_ren_fps > 0 {
-                    self.cached_ren_fps
-                } else if avg_ms > 0.1 {
-                    (1000.0 / avg_ms).round() as u32
+                let samples: Vec<f32> = self.frame_intervals.iter().map(|&(_, ms)| ms).collect();
+                let (avg_ms, low_fps) = if ren_fps == 0 {
+                    (0.0, 0)
                 } else {
-                    self.cached_ren_fps
+                    compute_frametime_stats(&samples)
+                };
+                let active_render_ms = if self
+                    .last_active_at
+                    .map(|t| now.duration_since(t) < Duration::from_secs(3))
+                    .unwrap_or(false)
+                {
+                    self.render_ms_ema
+                } else {
+                    0.0
                 };
                 let stage_label = if self.in_launcher_mode {
                     "启动器直通"
@@ -533,11 +550,12 @@ impl ViewerApp {
                     .map(|p| p.name.as_str())
                     .unwrap_or("原图");
                 let hud_data = PerfHudData {
-                    render_fps: live_fps,
-                    capture_fps: self.cached_cap_fps,
-                    swap_fps: self.cached_swp_fps,
+                    render_fps: ren_fps,
+                    capture_fps: cap_fps,
+                    swap_fps: swp_fps,
                     one_pct_low_fps: low_fps,
                     frametime_ms: avg_ms,
+                    render_ms: active_render_ms,
                     backend,
                     stage_label,
                     src_w: src_sz.width,
@@ -555,10 +573,17 @@ impl ViewerApp {
             }
         }
 
-        // Request redraw while toast is fading
-        if self.toast_until.map(|u| now <= u + Duration::from_millis(50)).unwrap_or(false) {
-            if let Some(ref gl) = self.gl_state {
-                gl.window.request_redraw();
+        // Only animate redraws during toast fade-in (160ms) and fade-out (350ms), throttled to 60 Hz
+        if let (Some(set_at), Some(until)) = (self.toast_set_at, self.toast_until) {
+            let in_fade_in = now < set_at + Duration::from_millis(180);
+            let in_fade_out = now + Duration::from_millis(370) >= until && now <= until + Duration::from_millis(40);
+            if (in_fade_in || in_fade_out)
+                && now.duration_since(self.toast_redraw_at) >= Duration::from_millis(16)
+            {
+                self.toast_redraw_at = now;
+                if let Some(ref gl) = self.gl_state {
+                    gl.window.request_redraw();
+                }
             }
         }
 
@@ -620,7 +645,13 @@ impl ViewerApp {
                 self.next_housekeeping = now + Duration::from_secs(1);
             }
             if s.nested && now >= self.next_scan {
-                self.next_scan = now + Duration::from_millis(150);
+                let scan_interval = if s.win != 0 && self.last_client_role == Some(WindowRole::Game)
+                {
+                    Duration::from_millis(1000)
+                } else {
+                    Duration::from_millis(150)
+                };
+                self.next_scan = now + scan_interval;
                 if s.headless
                     && s.select_client_with_target(
                         self.virtual_target,
@@ -680,11 +711,17 @@ impl ViewerApp {
             if !exited_empty {
                 match s.grab(&mut self.frame, force, &mut self.shared) {
                     GrabResult::Updated => {
-                        self.captured += 1;
+                        let done_at = Instant::now();
+                        self.capture_times.push_back(done_at);
+                        self.last_active_at = Some(done_at);
                         self.had_image = true;
+                        // Phase-locked cadence from tick start without half-period penalty
                         let candidate = self.next_due + self.period;
-                        let min_next = now + self.period / 2;
-                        self.next_due = candidate.max(min_next);
+                        self.next_due = if candidate > now && candidate <= now + self.period * 2 {
+                            candidate
+                        } else {
+                            now + self.period
+                        };
                         if let Some(ref mut gl) = self.gl_state {
                             gl.renderer.mark_dirty();
                         }
@@ -1200,10 +1237,21 @@ impl ApplicationHandler for ViewerApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.tick(event_loop);
-        let wait_ms = if self.src.is_some() { 2 } else { 33 };
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(wait_ms),
-        ));
+        let now = Instant::now();
+        let wake_at = if self.src.is_some() && !self.paused_for_editor {
+            if now < self.next_due {
+                self.next_due
+            } else {
+                let recently_active = self
+                    .last_active_at
+                    .map(|t| now.duration_since(t) < Duration::from_millis(250))
+                    .unwrap_or(true);
+                now + Duration::from_millis(if recently_active { 1 } else { 4 })
+            }
+        } else {
+            now + Duration::from_millis(33)
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
     }
 
     fn window_event(
@@ -1339,8 +1387,11 @@ impl ApplicationHandler for ViewerApp {
                 if let Some(ref mut gl) = self.gl_state {
                     let sz = gl.window.inner_size();
                     let canvas = Size2D::new(sz.width, sz.height);
+                    let prev_rendered = gl.renderer.rendered;
+                    let t0 = Instant::now();
                     unsafe {
-                        let _ = gl.context.make_current(&gl.surface);
+                        // Context is already current on this thread from resumed() —
+                        // avoiding redundant eglMakeCurrent prevents per-frame NVIDIA flushes.
                         gl.renderer.paint(
                             canvas,
                             &self.frame,
@@ -1350,21 +1401,31 @@ impl ApplicationHandler for ViewerApp {
                             hud_corner,
                         );
                     }
+                    let paint_ms = t0.elapsed().as_secs_f32() * 1000.0;
                     let _ = gl.surface.swap_buffers(&gl.context);
-                    if gl.renderer.rendered != self.last_swap {
-                        let now = Instant::now();
+                    let done = Instant::now();
+                    self.swap_times.push_back(done);
+
+                    if gl.renderer.rendered != prev_rendered {
+                        self.render_times.push_back(done);
+                        self.last_active_at = Some(done);
+                        if self.render_ms_ema <= 0.01 {
+                            self.render_ms_ema = paint_ms;
+                        } else {
+                            self.render_ms_ema = self.render_ms_ema * 0.8 + paint_ms * 0.2;
+                        }
                         if let Some(prev) = self.last_frame_at {
-                            let ms = now.duration_since(prev).as_secs_f32() * 1000.0;
-                            if ms > 0.2 && ms < 250.0 {
-                                if self.frametimes.len() >= 60 {
-                                    self.frametimes.pop_front();
+                            let ms = done.duration_since(prev).as_secs_f32() * 1000.0;
+                            // Ignore static VN dialogue pauses (> 120 ms) when computing active frame cadence
+                            if ms > 0.3 && ms < 120.0 {
+                                if self.frame_intervals.len() >= 120 {
+                                    self.frame_intervals.pop_front();
                                 }
-                                self.frametimes.push_back(ms);
+                                self.frame_intervals.push_back((done, ms));
                             }
                         }
-                        self.last_frame_at = Some(now);
-                        self.swaps += 1;
-                        self.last_swap = gl.renderer.rendered;
+                        self.last_frame_at = Some(done);
+                        self.last_rendered_count = gl.renderer.rendered;
                     }
                 }
             }

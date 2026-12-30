@@ -1,6 +1,7 @@
 fn main() {
     for lib in [
         "x11",
+        "xext",
         "xcomposite",
         "xdamage",
         "xtst",

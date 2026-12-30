@@ -57,6 +57,11 @@ impl HudCorner {
     }
 }
 
+const TEX_UNIFORMS: [&str; 16] = [
+    "u_t0", "u_t1", "u_t2", "u_t3", "u_t4", "u_t5", "u_t6", "u_t7", "u_t8", "u_t9", "u_t10",
+    "u_t11", "u_t12", "u_t13", "u_t14", "u_t15",
+];
+
 struct TempSlot {
     tex: glow::Texture,
     size: Size2D,
@@ -77,6 +82,9 @@ pub struct Renderer {
     bytes: i64,
     limit: i32,
     raw_tex: glow::Texture,
+    pbos: [Option<glow::Buffer>; 2],
+    pbo_idx: usize,
+    pbo_bytes: usize,
     vao: glow::VertexArray,
     imported_tex: Option<glow::Texture>,
     bound: Option<SharedFrame>,
@@ -107,6 +115,29 @@ impl Renderer {
         let raw_tex = gl
             .create_texture()
             .map_err(|e| format!("无法创建纹理: {e}"))?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(raw_tex));
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::LINEAR as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::LINEAR as i32,
+        );
+        let pbo0 = gl.create_buffer().ok();
+        let pbo1 = gl.create_buffer().ok();
         let mrt_fbo = gl
             .create_framebuffer()
             .map_err(|e| format!("无法创建 MRT 帧缓冲: {e}"))?;
@@ -126,6 +157,9 @@ impl Renderer {
             bytes: 0,
             limit,
             raw_tex,
+            pbos: [pbo0, pbo1],
+            pbo_idx: 0,
+            pbo_bytes: 0,
             vao,
             imported_tex: None,
             bound: None,
@@ -187,12 +221,37 @@ impl Renderer {
 
     pub fn set_perf_hud(&mut self, data: Option<&PerfHudData<'_>>) {
         unsafe {
-            if let Some(old) = self.hud_tex.take() {
-                self.gl.delete_texture(old.tex);
-            }
-            if let Some(d) = data {
-                if let Some(bmp) = self.osd.render_perf_hud(d) {
-                    self.hud_tex = self.upload_osd(&bmp);
+            match data {
+                None => {
+                    if let Some(old) = self.hud_tex.take() {
+                        self.gl.delete_texture(old.tex);
+                    }
+                }
+                Some(d) => {
+                    if let Some(bmp) = self.osd.render_perf_hud(d) {
+                        if let Some(ref existing) = self.hud_tex {
+                            if existing.width == bmp.width && existing.height == bmp.height {
+                                self.gl.bind_texture(glow::TEXTURE_2D, Some(existing.tex));
+                                self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                                self.gl.tex_sub_image_2d(
+                                    glow::TEXTURE_2D,
+                                    0,
+                                    0,
+                                    0,
+                                    bmp.width as i32,
+                                    bmp.height as i32,
+                                    glow::RGBA,
+                                    glow::UNSIGNED_BYTE,
+                                    glow::PixelUnpackData::Slice(Some(&bmp.rgba)),
+                                );
+                                return;
+                            }
+                        }
+                        if let Some(old) = self.hud_tex.take() {
+                            self.gl.delete_texture(old.tex);
+                        }
+                        self.hud_tex = self.upload_osd(&bmp);
+                    }
                 }
             }
         }
@@ -528,26 +587,6 @@ impl Renderer {
 
     unsafe fn bind_image(&self, tex: glow::Texture) {
         self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        self.gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_WRAP_S,
-            glow::CLAMP_TO_EDGE as i32,
-        );
-        self.gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_WRAP_T,
-            glow::CLAMP_TO_EDGE as i32,
-        );
-        self.gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_MIN_FILTER,
-            glow::LINEAR as i32,
-        );
-        self.gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_MAG_FILTER,
-            glow::LINEAR as i32,
-        );
     }
 
     pub fn physical_area(&self, canvas: Size2D, source_size: Size2D) -> RectI {
@@ -677,18 +716,51 @@ impl Renderer {
                         glow::PixelUnpackData::Slice(None),
                     );
                     self.cpu_storage = self.allocated;
+                    self.pbo_bytes = 0;
                 }
-                self.gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    self.allocated.width as i32,
-                    self.allocated.height as i32,
-                    glow::BGRA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(&frame.bgra)),
-                );
+                let expected = (self.allocated.width as usize) * (self.allocated.height as usize) * 4;
+                if frame.bgra.len() >= expected {
+                    if let Some(pbo) = self.pbos[self.pbo_idx] {
+                        self.pbo_idx ^= 1;
+                        self.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(pbo));
+                        // Orphan previous buffer storage to avoid GPU/CPU sync stall
+                        self.gl.buffer_data_size(
+                            glow::PIXEL_UNPACK_BUFFER,
+                            expected as i32,
+                            glow::STREAM_DRAW,
+                        );
+                        self.gl.buffer_sub_data_u8_slice(
+                            glow::PIXEL_UNPACK_BUFFER,
+                            0,
+                            &frame.bgra[..expected],
+                        );
+                        self.gl.tex_sub_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            0,
+                            0,
+                            self.allocated.width as i32,
+                            self.allocated.height as i32,
+                            glow::BGRA,
+                            glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::BufferOffset(0),
+                        );
+                        self.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                        self.pbo_bytes = expected;
+                    } else {
+                        self.gl.tex_sub_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            0,
+                            0,
+                            self.allocated.width as i32,
+                            self.allocated.height as i32,
+                            glow::BGRA,
+                            glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(Some(&frame.bgra[..expected])),
+                        );
+                    }
+                }
             }
 
             let mut result = input_tex;
@@ -818,9 +890,10 @@ impl Renderer {
                             };
                             self.gl.active_texture(glow::TEXTURE0 + ti as u32);
                             self.bind_image(tex);
-                            let uname = format!("u_t{ti}");
-                            if let Some(loc) = self.gl.get_uniform_location(p, &uname) {
-                                self.gl.uniform_1_i32(Some(&loc), ti as i32);
+                            if let Some(&uname) = TEX_UNIFORMS.get(ti) {
+                                if let Some(loc) = self.gl.get_uniform_location(p, uname) {
+                                    self.gl.uniform_1_i32(Some(&loc), ti as i32);
+                                }
                             }
                         }
 
@@ -1033,5 +1106,10 @@ impl Renderer {
         }
         self.gl.delete_vertex_array(self.vao);
         self.gl.delete_texture(self.raw_tex);
+        for pbo in &mut self.pbos {
+            if let Some(b) = pbo.take() {
+                self.gl.delete_buffer(b);
+            }
+        }
     }
 }

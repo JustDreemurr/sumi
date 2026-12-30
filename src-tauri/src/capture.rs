@@ -145,6 +145,108 @@ impl CpuFrame {
     }
 }
 
+struct ShmCapture {
+    img: *mut XImage,
+    info: XShmSegmentInfo,
+    width: u32,
+    height: u32,
+    depth: u32,
+}
+
+impl ShmCapture {
+    unsafe fn create(
+        display: *mut Display,
+        visual: *mut Visual,
+        width: u32,
+        height: u32,
+        depth: u32,
+    ) -> Option<Self> {
+        let mut info = XShmSegmentInfo {
+            shmseg: 0,
+            shmid: -1,
+            shmaddr: std::ptr::null_mut(),
+            read_only: False,
+        };
+        let img = XShmCreateImage(
+            display,
+            visual,
+            depth,
+            ZPixmap,
+            std::ptr::null_mut(),
+            &mut info,
+            width,
+            height,
+        );
+        if img.is_null() {
+            return None;
+        }
+        let bytes = ((*img).bytes_per_line as usize).saturating_mul((*img).height as usize);
+        if bytes == 0 {
+            destroy_ximage(img);
+            return None;
+        }
+        let shmid = libc::shmget(libc::IPC_PRIVATE, bytes, libc::IPC_CREAT | 0o600);
+        if shmid < 0 {
+            destroy_ximage(img);
+            return None;
+        }
+        let addr = libc::shmat(shmid, std::ptr::null(), 0);
+        if addr == (-1isize) as *mut libc::c_void {
+            libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+            destroy_ximage(img);
+            return None;
+        }
+        info.shmid = shmid;
+        info.shmaddr = addr as *mut std::ffi::c_char;
+        (*img).data = info.shmaddr;
+
+        LAST_ERROR.store(0, Ordering::SeqCst);
+        let attached = XShmAttach(display, &mut info);
+        XSync(display, False);
+        // Mark segment for automatic deletion once detached or process exits
+        libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+
+        if attached == 0 || LAST_ERROR.load(Ordering::SeqCst) != 0 {
+            libc::shmdt(addr);
+            (*img).data = std::ptr::null_mut();
+            destroy_ximage(img);
+            return None;
+        }
+        Some(Self {
+            img,
+            info,
+            width,
+            height,
+            depth,
+        })
+    }
+
+    unsafe fn destroy(mut self, display: *mut Display) {
+        if !display.is_null() {
+            XShmDetach(display, &mut self.info);
+        }
+        if !self.info.shmaddr.is_null() {
+            libc::shmdt(self.info.shmaddr as *const libc::c_void);
+            self.info.shmaddr = std::ptr::null_mut();
+        }
+        if !self.img.is_null() {
+            (*self.img).data = std::ptr::null_mut();
+            destroy_ximage(self.img);
+            self.img = std::ptr::null_mut();
+        }
+    }
+}
+
+#[derive(Default)]
+struct CachedAtoms {
+    wm_transient_for: Atom,
+    net_wm_window_type: Atom,
+    net_wm_window_type_dialog: Atom,
+    net_wm_window_type_utility: Atom,
+    net_wm_window_type_splash: Atom,
+    net_wm_pid: Atom,
+}
+
 pub enum GrabResult {
     Unchanged,
     Updated,
@@ -171,6 +273,14 @@ pub struct Source {
     pub buttons: HashSet<u32>,
     pub dma_possible: bool,
     pub dma: Option<SharedFrame>,
+    pub shm_possible: bool,
+    shm: Option<ShmCapture>,
+    attr_valid: bool,
+    win_depth: i32,
+    win_border: i32,
+    win_visual: *mut Visual,
+    atoms: CachedAtoms,
+    logged_backend: bool,
     pub error: String,
     pub last_exit_code: Option<i32>,
 }
@@ -197,6 +307,14 @@ impl Default for Source {
             buttons: HashSet::new(),
             dma_possible: std::env::var_os("SUMI_CPU_CAPTURE").is_none(),
             dma: None,
+            shm_possible: true,
+            shm: None,
+            attr_valid: false,
+            win_depth: 24,
+            win_border: 0,
+            win_visual: std::ptr::null_mut(),
+            atoms: CachedAtoms::default(),
+            logged_backend: false,
             error: String::new(),
             last_exit_code: None,
         }
@@ -208,6 +326,9 @@ impl Drop for Source {
         self.release();
         unsafe {
             if !self.display.is_null() {
+                if let Some(shm) = self.shm.take() {
+                    shm.destroy(self.display);
+                }
                 if self.damage != 0 {
                     XDamageDestroy(self.display, self.damage);
                 }
@@ -271,8 +392,39 @@ impl Source {
             SOURCE_DISPLAY.store(self.display, Ordering::SeqCst);
             PREVIOUS_HANDLER = XSetErrorHandler(Some(handle_error));
             self.root = XDefaultRootWindow(self.display);
+            self.shm_possible = XShmQueryExtension(self.display) != 0;
+            self.atoms = CachedAtoms {
+                wm_transient_for: XInternAtom(self.display, c"WM_TRANSIENT_FOR".as_ptr(), False),
+                net_wm_window_type: XInternAtom(self.display, c"_NET_WM_WINDOW_TYPE".as_ptr(), False),
+                net_wm_window_type_dialog: XInternAtom(
+                    self.display,
+                    c"_NET_WM_WINDOW_TYPE_DIALOG".as_ptr(),
+                    False,
+                ),
+                net_wm_window_type_utility: XInternAtom(
+                    self.display,
+                    c"_NET_WM_WINDOW_TYPE_UTILITY".as_ptr(),
+                    False,
+                ),
+                net_wm_window_type_splash: XInternAtom(
+                    self.display,
+                    c"_NET_WM_WINDOW_TYPE_SPLASH".as_ptr(),
+                    False,
+                ),
+                net_wm_pid: XInternAtom(self.display, c"_NET_WM_PID".as_ptr(), False),
+            };
         }
         true
+    }
+
+    pub fn backend_label(&self, gpu_active: bool) -> &'static str {
+        if gpu_active {
+            "DMA-BUF"
+        } else if self.shm.is_some() {
+            "SHM"
+        } else {
+            "CPU"
+        }
     }
 
     pub fn ensure_error_handler(&self) {
@@ -447,6 +599,13 @@ impl Source {
         self.win = 0;
         self.size = Size2D::new(0, 0);
         self.dma = None;
+        self.attr_valid = false;
+        self.logged_backend = false;
+        if !self.display.is_null() {
+            if let Some(shm) = self.shm.take() {
+                unsafe { shm.destroy(self.display) };
+            }
+        }
         self.redirected = false;
     }
 
@@ -576,8 +735,7 @@ impl Source {
     }
 
     unsafe fn is_dialog_window(&self, w: Window) -> bool {
-        // Check WM_TRANSIENT_FOR
-        let transient_atom = XInternAtom(self.display, c"WM_TRANSIENT_FOR".as_ptr(), False);
+        let transient_atom = self.atoms.wm_transient_for;
         let (mut t, mut f, mut n, mut left) = (0, 0, 0, 0);
         let mut data: *mut u8 = std::ptr::null_mut();
         XGetWindowProperty(
@@ -602,12 +760,10 @@ impl Source {
             return true;
         }
 
-        // Check _NET_WM_WINDOW_TYPE against dialog/utility/splash atoms
-        let type_atom = XInternAtom(self.display, c"_NET_WM_WINDOW_TYPE".as_ptr(), False);
-        let dialog_atom = XInternAtom(self.display, c"_NET_WM_WINDOW_TYPE_DIALOG".as_ptr(), False);
-        let utility_atom =
-            XInternAtom(self.display, c"_NET_WM_WINDOW_TYPE_UTILITY".as_ptr(), False);
-        let splash_atom = XInternAtom(self.display, c"_NET_WM_WINDOW_TYPE_SPLASH".as_ptr(), False);
+        let type_atom = self.atoms.net_wm_window_type;
+        let dialog_atom = self.atoms.net_wm_window_type_dialog;
+        let utility_atom = self.atoms.net_wm_window_type_utility;
+        let splash_atom = self.atoms.net_wm_window_type_splash;
 
         let mut data2: *mut u8 = std::ptr::null_mut();
         let (mut t2, mut f2, mut n2, mut left2) = (0, 0, 0, 0);
@@ -639,7 +795,7 @@ impl Source {
     }
 
     unsafe fn window_process_name(&self, w: Window) -> String {
-        let pid_atom = XInternAtom(self.display, c"_NET_WM_PID".as_ptr(), False);
+        let pid_atom = self.atoms.net_wm_pid;
         let (mut t, mut f, mut n, mut left) = (0, 0, 0, 0);
         let mut data: *mut u8 = std::ptr::null_mut();
         XGetWindowProperty(
@@ -1117,6 +1273,8 @@ impl Source {
 
     pub fn attach(&mut self, w: Window) -> bool {
         self.win = w;
+        self.attr_valid = false;
+        self.logged_backend = false;
         unsafe {
             let (mut e, mut b) = (0, 0);
             if self.win == 0 || XCompositeQueryExtension(self.display, &mut e, &mut b) == 0 {
@@ -1125,6 +1283,7 @@ impl Source {
             }
             LAST_ERROR.store(0, Ordering::SeqCst);
             XCompositeRedirectWindow(self.display, w, CompositeRedirectAutomatic);
+            XSelectInput(self.display, w, StructureNotifyMask);
             if self.headless {
                 XSetInputFocus(self.display, w, RevertToPointerRoot, CurrentTime);
             }
@@ -1218,74 +1377,120 @@ impl Source {
         }
         unsafe {
             LAST_ERROR.store(0, Ordering::SeqCst);
-            let mut changed = force || self.damage == 0;
+            let mut damaged = false;
+            let mut saw_configure = false;
+            let mut saw_destroyed = false;
             while XPending(self.display) > 0 {
                 let mut ev: XEvent = std::mem::zeroed();
                 XNextEvent(self.display, &mut ev);
                 if self.damage != 0 && ev.kind == self.damage_event + XDamageNotify {
-                    changed = true;
-                    XDamageSubtract(self.display, self.damage, 0, 0);
+                    damaged = true;
+                } else if ev.kind == ConfigureNotify {
+                    saw_configure = true;
+                } else if ev.kind == DestroyNotify || ev.kind == UnmapNotify {
+                    saw_destroyed = true;
                 }
             }
+            if damaged && self.damage != 0 {
+                XDamageSubtract(self.display, self.damage, 0, 0);
+                XFlush(self.display);
+            }
+            if saw_destroyed && !self.nested {
+                // Re-verify via XGetWindowAttributes below
+                saw_configure = true;
+            }
+            let changed = damaged || saw_configure || force || self.damage == 0 || !self.attr_valid;
             if !changed || self.win == 0 {
                 return GrabResult::Unchanged;
             }
-            let mut a: XWindowAttributes = std::mem::zeroed();
-            if XGetWindowAttributes(self.display, self.win, &mut a) == 0 {
-                if self.headless {
-                    self.detach();
+
+            // Only perform synchronous XGetWindowAttributes / XTranslateCoordinates on attach,
+            // ConfigureNotify, or periodic housekeeping — NOT on every hot frame!
+            let need_attr_query = !self.attr_valid || saw_configure || force;
+            let mut new_size = self.size;
+            if need_attr_query {
+                let mut a: XWindowAttributes = std::mem::zeroed();
+                if XGetWindowAttributes(self.display, self.win, &mut a) == 0 {
+                    if self.headless {
+                        self.detach();
+                        return GrabResult::Unchanged;
+                    }
+                    return GrabResult::Closed("游戏窗口已关闭".into());
+                }
+                if a.map_state != IsViewable || a.width <= 0 || a.height <= 0 {
+                    self.size = Size2D::new(0, 0);
+                    self.attr_valid = false;
                     return GrabResult::Unchanged;
                 }
-                return GrabResult::Closed("游戏窗口已关闭".into());
+                if a.depth != 24 && a.depth != 32 {
+                    return GrabResult::Closed("仅支持 24 / 32 位真彩色窗口".into());
+                }
+                self.win_depth = a.depth;
+                self.win_border = a.border_width;
+                self.win_visual = a.visual;
+                self.attr_valid = true;
+                if self.headless {
+                    let (mut rx, mut ry) = (a.x + a.border_width, a.y + a.border_width);
+                    let mut child = 0;
+                    if XTranslateCoordinates(
+                        self.display,
+                        self.win,
+                        self.root,
+                        0,
+                        0,
+                        &mut rx,
+                        &mut ry,
+                        &mut child,
+                    ) != 0
+                    {
+                        self.origin = (rx, ry);
+                    } else {
+                        self.origin = (a.x + a.border_width, a.y + a.border_width);
+                    }
+                }
+                new_size = Size2D::new(a.width as u32, a.height as u32);
             }
-            if a.map_state != IsViewable || a.width <= 0 || a.height <= 0 {
-                self.size = Size2D::new(0, 0);
+
+            if new_size.is_empty() {
                 return GrabResult::Unchanged;
             }
-            if a.depth != 24 && a.depth != 32 {
-                return GrabResult::Closed("仅支持 24 / 32 位真彩色窗口".into());
-            }
-            if self.headless {
-                let (mut rx, mut ry) = (a.x + a.border_width, a.y + a.border_width);
-                let mut child = 0;
-                if XTranslateCoordinates(
-                    self.display,
-                    self.win,
-                    self.root,
-                    0,
-                    0,
-                    &mut rx,
-                    &mut ry,
-                    &mut child,
-                ) != 0
-                {
-                    self.origin = (rx, ry);
-                } else {
-                    self.origin = (a.x + a.border_width, a.y + a.border_width);
-                }
-            }
-            let new_size = Size2D::new(a.width as u32, a.height as u32);
-            if self.size != new_size || (force && (!self.nested || self.headless)) {
+
+            // Re-name XComposite pixmap ONLY on initial attach, resize/configure, or DMA-BUF retry
+            // (never tear down a healthy active DMA-BUF every second!)
+            let resized = self.size != new_size;
+            let need_pixmap = (!self.nested || self.headless)
+                && (resized
+                    || saw_configure
+                    || self.pix == 0
+                    || (force && self.dma_possible && self.dma.is_none()));
+            if resized {
                 self.size = new_size;
-                if !self.nested || self.headless {
-                    if self.pix != 0 {
-                        XFreePixmap(self.display, self.pix);
-                    }
-                    LAST_ERROR.store(0, Ordering::SeqCst);
-                    self.pix = XCompositeNameWindowPixmap(self.display, self.win);
-                    XSync(self.display, False);
-                    if LAST_ERROR.load(Ordering::SeqCst) != 0 {
-                        self.pix = 0;
-                    }
-                    self.dma = None;
-                    if self.dma_possible && self.pix != 0 && a.border_width == 0 {
-                        self.export_pixmap();
-                    }
+            }
+            if need_pixmap {
+                if self.pix != 0 {
+                    XFreePixmap(self.display, self.pix);
+                }
+                LAST_ERROR.store(0, Ordering::SeqCst);
+                self.pix = XCompositeNameWindowPixmap(self.display, self.win);
+                XSync(self.display, False);
+                if LAST_ERROR.load(Ordering::SeqCst) != 0 {
+                    self.pix = 0;
+                }
+                self.dma = None;
+                if self.dma_possible && self.pix != 0 && self.win_border == 0 {
+                    self.export_pixmap();
                 }
             }
 
             if self.dma_possible {
                 if let Some(ref gpu) = self.dma {
+                    if !self.logged_backend {
+                        self.logged_backend = true;
+                        eprintln!(
+                            "Sumi: capture path = DMA-BUF ({}x{})",
+                            self.size.width, self.size.height
+                        );
+                    }
                     *share = Some(Arc::clone(gpu));
                     frame.clear();
                     return GrabResult::Updated;
@@ -1294,77 +1499,172 @@ impl Source {
             *share = None;
 
             let drawable = if self.pix != 0 { self.pix } else { self.win };
-            let ox = if self.pix != 0 { a.border_width } else { 0 };
-            let oy = if self.pix != 0 { a.border_width } else { 0 };
+            let ox = if self.pix != 0 { self.win_border } else { 0 };
+            let oy = if self.pix != 0 { self.win_border } else { 0 };
+            let w = self.size.width as usize;
+            let h = self.size.height as usize;
+            let row_bytes = w * 4;
+            let total_bytes = row_bytes * h;
+
+            // Fast MIT-SHM capture path (avoids 8-33 MiB/frame Unix socket copies)
+            if self.shm_possible {
+                let need_new_shm = match &self.shm {
+                    Some(s) => {
+                        s.width != self.size.width
+                            || s.height != self.size.height
+                            || s.depth != self.win_depth as u32
+                    }
+                    None => true,
+                };
+                if need_new_shm {
+                    if let Some(old) = self.shm.take() {
+                        old.destroy(self.display);
+                    }
+                    let vis = if !self.win_visual.is_null() {
+                        self.win_visual
+                    } else {
+                        XDefaultVisual(self.display, XDefaultScreen(self.display))
+                    };
+                    self.shm = ShmCapture::create(
+                        self.display,
+                        vis,
+                        self.size.width,
+                        self.size.height,
+                        self.win_depth as u32,
+                    );
+                    if self.shm.is_none() {
+                        self.shm_possible = false;
+                    }
+                }
+
+                if let Some(ref shm) = self.shm {
+                    LAST_ERROR.store(0, Ordering::SeqCst);
+                    let ok = XShmGetImage(self.display, drawable, shm.img, ox, oy, AllPlanes);
+                    if ok != 0 && LAST_ERROR.load(Ordering::SeqCst) == 0 {
+                        if !self.logged_backend {
+                            self.logged_backend = true;
+                            eprintln!(
+                                "Sumi: capture path = MIT-SHM ({}x{}, dma_possible={})",
+                                self.size.width, self.size.height, self.dma_possible
+                            );
+                        }
+                        return Self::copy_ximage_to_frame(
+                            shm.img,
+                            self.size,
+                            w,
+                            h,
+                            row_bytes,
+                            total_bytes,
+                            damaged,
+                            frame,
+                        );
+                    } else {
+                        // Disable SHM if XShmGetImage rejected this drawable/visual
+                        if let Some(old) = self.shm.take() {
+                            old.destroy(self.display);
+                        }
+                        self.shm_possible = false;
+                    }
+                }
+            }
+
+            // Fallback: plain XGetImage
             let img = XGetImage(
                 self.display,
                 drawable,
                 ox,
                 oy,
-                a.width as u32,
-                a.height as u32,
+                self.size.width,
+                self.size.height,
                 AllPlanes,
                 ZPixmap,
             );
             if img.is_null() {
-                self.size = Size2D::new(0, 0);
+                self.attr_valid = false;
                 return GrabResult::Unchanged;
             }
-            if (*img).bits_per_pixel != 32 || (*img).byte_order != LSBFirst {
-                destroy_ximage(img);
-                return GrabResult::Closed("不支持此像素格式".into());
+            if !self.logged_backend {
+                self.logged_backend = true;
+                eprintln!(
+                    "Sumi: capture path = XGetImage fallback ({}x{})",
+                    self.size.width, self.size.height
+                );
             }
+            let res = Self::copy_ximage_to_frame(
+                img,
+                self.size,
+                w,
+                h,
+                row_bytes,
+                total_bytes,
+                damaged,
+                frame,
+            );
+            destroy_ximage(img);
+            res
+        }
+    }
 
-            let w = a.width as usize;
-            let h = a.height as usize;
-            let bpl = (*img).bytes_per_line as usize;
-            let row_bytes = w * 4;
-            let total_bytes = row_bytes * h;
-            let data_ptr = (*img).data as *const u8;
-            if data_ptr.is_null() || bpl < row_bytes || w == 0 || h == 0 {
-                destroy_ximage(img);
+    unsafe fn copy_ximage_to_frame(
+        img: *mut XImage,
+        new_size: Size2D,
+        w: usize,
+        h: usize,
+        row_bytes: usize,
+        total_bytes: usize,
+        damaged: bool,
+        frame: &mut CpuFrame,
+    ) -> GrabResult {
+        if (*img).bits_per_pixel != 32 || (*img).byte_order != LSBFirst {
+            return GrabResult::Closed("不支持此像素格式".into());
+        }
+        let bpl = (*img).bytes_per_line as usize;
+        let data_ptr = (*img).data as *const u8;
+        if data_ptr.is_null() || bpl < row_bytes || w == 0 || h == 0 {
+            return GrabResult::Unchanged;
+        }
+
+        let same_dims = frame.width == new_size.width
+            && frame.height == new_size.height
+            && frame.bgra.len() == total_bytes;
+
+        if bpl == row_bytes {
+            let src_slice = std::slice::from_raw_parts(data_ptr, total_bytes);
+            // Skip expensive 8-33 MiB CPU memcmp when XDamage already notified us of a change!
+            if !damaged && same_dims && frame.bgra.as_slice() == src_slice {
                 return GrabResult::Unchanged;
             }
-
-            let fresh = if bpl == row_bytes {
-                let src_slice = std::slice::from_raw_parts(data_ptr, total_bytes);
-                if frame.width == new_size.width
-                    && frame.height == new_size.height
-                    && frame.bgra == src_slice
-                {
-                    false
-                } else {
-                    frame.width = new_size.width;
-                    frame.height = new_size.height;
-                    frame.bgra.clear();
-                    frame.bgra.extend_from_slice(src_slice);
-                    true
-                }
-            } else {
-                let mut packed = Vec::with_capacity(total_bytes);
+            frame.width = new_size.width;
+            frame.height = new_size.height;
+            if frame.bgra.len() != total_bytes {
+                frame.bgra.resize(total_bytes, 0);
+            }
+            frame.bgra.copy_from_slice(src_slice);
+            GrabResult::Updated
+        } else {
+            if !damaged && same_dims {
+                let mut identical = true;
                 for y in 0..h {
                     let row = std::slice::from_raw_parts(data_ptr.add(y * bpl), row_bytes);
-                    packed.extend_from_slice(row);
+                    if &frame.bgra[y * row_bytes..(y + 1) * row_bytes] != row {
+                        identical = false;
+                        break;
+                    }
                 }
-                if frame.width == new_size.width
-                    && frame.height == new_size.height
-                    && frame.bgra == packed
-                {
-                    false
-                } else {
-                    frame.width = new_size.width;
-                    frame.height = new_size.height;
-                    frame.bgra = packed;
-                    true
+                if identical {
+                    return GrabResult::Unchanged;
                 }
-            };
-
-            destroy_ximage(img);
-            if fresh {
-                GrabResult::Updated
-            } else {
-                GrabResult::Unchanged
             }
+            frame.width = new_size.width;
+            frame.height = new_size.height;
+            if frame.bgra.len() != total_bytes {
+                frame.bgra.resize(total_bytes, 0);
+            }
+            for y in 0..h {
+                let row = std::slice::from_raw_parts(data_ptr.add(y * bpl), row_bytes);
+                frame.bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(row);
+            }
+            GrabResult::Updated
         }
     }
 

@@ -36,12 +36,16 @@ pub const KeyRelease: c_int = 3;
 pub const ButtonPress: c_int = 4;
 pub const ButtonRelease: c_int = 5;
 pub const MotionNotify: c_int = 6;
+pub const UnmapNotify: c_int = 18;
+pub const DestroyNotify: c_int = 17;
+pub const ConfigureNotify: c_int = 22;
 
 pub const KeyPressMask: c_long = 1 << 0;
 pub const KeyReleaseMask: c_long = 1 << 1;
 pub const ButtonPressMask: c_long = 1 << 2;
 pub const ButtonReleaseMask: c_long = 1 << 3;
 pub const PointerMotionMask: c_long = 1 << 6;
+pub const StructureNotifyMask: c_long = 1 << 17;
 
 pub const ShiftMask: c_uint = 1 << 0;
 pub const ControlMask: c_uint = 1 << 2;
@@ -176,6 +180,15 @@ pub union XEvent {
     pub pad: [c_long; 24],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XShmSegmentInfo {
+    pub shmseg: c_ulong,
+    pub shmid: c_int,
+    pub shmaddr: *mut c_char,
+    pub read_only: Bool,
+}
+
 pub type XErrorHandler = Option<unsafe extern "C" fn(*mut Display, *mut XErrorEvent) -> c_int>;
 
 // XCB + DRI3 FFI
@@ -256,7 +269,10 @@ extern "C" {
     pub fn XOpenDisplay(display_name: *const c_char) -> *mut Display;
     pub fn XCloseDisplay(display: *mut Display) -> c_int;
     pub fn XDefaultScreen(display: *mut Display) -> c_int;
+    pub fn XDefaultVisual(display: *mut Display, screen_number: c_int) -> *mut Visual;
+    pub fn XDefaultDepth(display: *mut Display, screen_number: c_int) -> c_int;
     pub fn XDefaultRootWindow(display: *mut Display) -> Window;
+    pub fn XSelectInput(display: *mut Display, w: Window, event_mask: c_long) -> c_int;
     pub fn XDisplayWidth(display: *mut Display, screen_number: c_int) -> c_int;
     pub fn XDisplayHeight(display: *mut Display, screen_number: c_int) -> c_int;
     pub fn XDisplayString(display: *mut Display) -> *mut c_char;
@@ -411,6 +427,29 @@ extern "C" {
         delay: c_ulong,
     ) -> c_int;
 
+    // MIT-SHM (libXext)
+    pub fn XShmQueryExtension(dpy: *mut Display) -> Bool;
+    pub fn XShmCreateImage(
+        dpy: *mut Display,
+        visual: *mut Visual,
+        depth: c_uint,
+        format: c_int,
+        data: *mut c_char,
+        shminfo: *mut XShmSegmentInfo,
+        width: c_uint,
+        height: c_uint,
+    ) -> *mut XImage;
+    pub fn XShmAttach(dpy: *mut Display, shminfo: *mut XShmSegmentInfo) -> Status;
+    pub fn XShmDetach(dpy: *mut Display, shminfo: *mut XShmSegmentInfo) -> Status;
+    pub fn XShmGetImage(
+        dpy: *mut Display,
+        d: Drawable,
+        image: *mut XImage,
+        x: c_int,
+        y: c_int,
+        plane_mask: c_ulong,
+    ) -> Bool;
+
     // X11-XCB + DRI3
     pub fn XGetXCBConnection(dpy: *mut Display) -> *mut xcb_connection_t;
     pub static mut xcb_dri3_id: c_int;
@@ -486,5 +525,10 @@ mod abi_tests {
         assert_eq!(offset_of!(xcb_dri3_buffers_from_pixmap_reply_t, bpp), 25);
         assert_eq!(size_of::<xcb_query_extension_reply_t>(), 12);
         assert_eq!(offset_of!(xcb_query_extension_reply_t, present), 8);
+        assert_eq!(size_of::<XShmSegmentInfo>(), 32);
+        assert_eq!(offset_of!(XShmSegmentInfo, shmseg), 0);
+        assert_eq!(offset_of!(XShmSegmentInfo, shmid), 8);
+        assert_eq!(offset_of!(XShmSegmentInfo, shmaddr), 16);
+        assert_eq!(offset_of!(XShmSegmentInfo, read_only), 24);
     }
 }
