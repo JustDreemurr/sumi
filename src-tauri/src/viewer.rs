@@ -4,12 +4,15 @@ use crate::config::{load_config, save_config};
 use crate::gpu::SharedFrame;
 use crate::render::Renderer;
 use crate::x11_ffi::{XKeysymToKeycode, Window};
-use glutin::config::ConfigTemplateBuilder;
-use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext, Version};
+use glutin::config::{Api, ConfigTemplateBuilder};
+use glutin::context::{
+    ContextApi, ContextAttributesBuilder, GlProfile, PossiblyCurrentContext, Version,
+};
 use glutin::display::GetGlDisplay;
 use glutin::prelude::*;
 use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
-use glutin_winit::{DisplayBuilder, GlWindow};
+use glutin_winit::DisplayBuilder;
+use glow::HasContext;
 use raw_window_handle::HasWindowHandle;
 use serde::{Deserialize, Serialize};
 use std::ffi::CString;
@@ -504,6 +507,7 @@ impl ViewerApp {
         }
 
         if let Some(err) = fatal_err {
+            eprintln!("Sumi: fatal renderer error: {err}");
             emit_ipc(self.spec.ipc, &ViewerEvent::Error { message: err });
             self.finish(event_loop);
             return;
@@ -574,7 +578,12 @@ impl ViewerApp {
                 } else {
                     let start = *self.empty_since.get_or_insert(now);
                     let elapsed = now.duration_since(start);
-                    if elapsed > Duration::from_secs(2) && !s.is_game_running() {
+                    let grace = if self.had_image {
+                        Duration::from_secs(3)
+                    } else {
+                        Duration::from_secs(5)
+                    };
+                    if elapsed > grace && !s.is_game_running() {
                         exited_empty = true;
                     } else if elapsed > Duration::from_secs(4) {
                         waiting_toast = true;
@@ -608,8 +617,12 @@ impl ViewerApp {
             need_redraw = true;
         }
         if exited_empty {
+            let code = self.src.as_ref().and_then(|s| s.last_exit_code).unwrap_or(0);
+            eprintln!(
+                "Sumi: virtual display closing (had_image={}, exit_code={code})",
+                self.had_image
+            );
             if !self.had_image {
-                let code = self.src.as_ref().and_then(|s| s.last_exit_code).unwrap_or(0);
                 emit_ipc(
                     self.spec.ipc,
                     &ViewerEvent::Error {
@@ -626,6 +639,7 @@ impl ViewerApp {
             self.show_toast("等待虚拟显示器中的游戏窗口  ·  F12 返回");
         }
         if let Some(reason) = close_reason {
+            eprintln!("Sumi: capture closed: {reason}");
             self.show_toast(reason);
             self.closing_at = Some(now + Duration::from_millis(700));
         }
@@ -637,6 +651,7 @@ impl ViewerApp {
     }
 
     fn apply_stage_role(&mut self, role: WindowRole, cw: u32, ch: u32) {
+        eprintln!("Sumi: stage -> {:?} ({cw}×{ch})", role);
         let is_launcher = role == WindowRole::Launcher;
         self.in_launcher_mode = is_launcher;
         if let Some(ref mut gl) = self.gl_state {
@@ -929,56 +944,88 @@ impl ApplicationHandler for ViewerApp {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
 
-        let template = ConfigTemplateBuilder::new().with_alpha_size(8);
+        let template = ConfigTemplateBuilder::new().with_api(Api::OPENGL);
         let display_builder = DisplayBuilder::new().with_window_attributes(Some(attrs));
-        let (window, gl_config) = match display_builder.build(event_loop, template, |configs| {
+        let built = display_builder.build(event_loop, template, |configs| {
             configs
                 .reduce(|accum, config| {
+                    let accum_gl = accum.api().contains(Api::OPENGL);
+                    let cfg_gl = config.api().contains(Api::OPENGL);
+                    if cfg_gl && !accum_gl {
+                        return config;
+                    }
+                    if accum_gl && !cfg_gl {
+                        return accum;
+                    }
                     if config.num_samples() < accum.num_samples() {
                         config
                     } else {
                         accum
                     }
                 })
-                .unwrap()
-        }) {
+                .expect("no OpenGL config available")
+        });
+
+        let (window, gl_config) = match built {
             Ok((Some(w), c)) => (w, c),
             Ok((None, _)) => {
                 self.startup_error = Some("无法创建 OpenGL 窗口".into());
+                eprintln!("Sumi: failed to create OpenGL window (None)");
                 event_loop.exit();
                 return;
             }
             Err(e) => {
                 self.startup_error = Some(format!("无法创建 OpenGL 窗口: {e}"));
+                eprintln!("Sumi: failed to create OpenGL window: {e}");
                 event_loop.exit();
                 return;
             }
         };
 
+        // Re-install our X11 non-fatal error handler in case winit/glutin replaced it
+        if let Some(ref s) = self.src {
+            s.ensure_error_handler();
+        }
+
         let raw_window_handle = window.window_handle().ok().map(|h| h.as_raw());
         let gl_display = gl_config.display();
         let context_attrs = ContextAttributesBuilder::new()
             .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
+            .with_profile(GlProfile::Core)
+            .build(raw_window_handle);
+        let fallback_attrs = ContextAttributesBuilder::new()
+            .with_context_api(ContextApi::OpenGl(None))
             .build(raw_window_handle);
 
-        let not_current = match unsafe { gl_display.create_context(&gl_config, &context_attrs) } {
+        let not_current = match unsafe { gl_display.create_context(&gl_config, &context_attrs) }
+            .or_else(|_| unsafe { gl_display.create_context(&gl_config, &fallback_attrs) })
+        {
             Ok(c) => c,
             Err(e) => {
                 self.startup_error = Some(format!("无法创建桌面 OpenGL 3.3 上下文: {e}"));
+                eprintln!("Sumi: failed to create OpenGL 3.3 context: {e}");
                 event_loop.exit();
                 return;
             }
         };
 
         let size = window.inner_size();
-        let surface_attrs = window
-            .build_surface_attributes(SurfaceAttributesBuilder::<WindowSurface>::new())
-            .unwrap();
+        let sw = NonZeroU32::new(size.width.max(1)).unwrap();
+        let sh = NonZeroU32::new(size.height.max(1)).unwrap();
+        let Some(rwh) = raw_window_handle else {
+            self.startup_error = Some("无法获取原生窗口句柄".into());
+            eprintln!("Sumi: missing raw window handle");
+            event_loop.exit();
+            return;
+        };
+        let surface_attrs =
+            SurfaceAttributesBuilder::<WindowSurface>::new().build(rwh, sw, sh);
         let surface = match unsafe { gl_display.create_window_surface(&gl_config, &surface_attrs) }
         {
             Ok(s) => s,
             Err(e) => {
                 self.startup_error = Some(format!("无法创建 OpenGL Surface: {e}"));
+                eprintln!("Sumi: failed to create OpenGL surface: {e}");
                 event_loop.exit();
                 return;
             }
@@ -987,6 +1034,7 @@ impl ApplicationHandler for ViewerApp {
             Ok(c) => c,
             Err(e) => {
                 self.startup_error = Some(format!("无法激活 OpenGL 上下文: {e}"));
+                eprintln!("Sumi: failed to make OpenGL context current: {e}");
                 event_loop.exit();
                 return;
             }
@@ -1002,6 +1050,13 @@ impl ApplicationHandler for ViewerApp {
                 }
             })
         };
+        unsafe {
+            eprintln!(
+                "Sumi: OpenGL {} · {}",
+                gl.get_parameter_string(glow::VERSION),
+                gl.get_parameter_string(glow::RENDERER)
+            );
+        }
 
         let mut renderer = match unsafe { Renderer::new(gl) } {
             Ok(r) => r,

@@ -275,11 +275,23 @@ impl Source {
         true
     }
 
+    pub fn ensure_error_handler(&self) {
+        if !self.display.is_null() {
+            unsafe {
+                SOURCE_DISPLAY.store(self.display, Ordering::SeqCst);
+                XSetErrorHandler(Some(handle_error));
+            }
+        }
+    }
+
     pub fn is_game_running(&mut self) -> bool {
         if let Some(child) = self.game.as_mut() {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    self.last_exit_code = status.code();
+                    if self.last_exit_code.is_none() {
+                        eprintln!("Sumi: game process exited with status {status}");
+                    }
+                    self.last_exit_code = status.code().or(Some(0));
                     false
                 }
                 Ok(None) => true,
@@ -1149,7 +1161,7 @@ impl Source {
                 }
                 return GrabResult::Closed("游戏窗口已关闭".into());
             }
-            if a.map_state != IsViewable {
+            if a.map_state != IsViewable || a.width <= 0 || a.height <= 0 {
                 self.size = Size2D::new(0, 0);
                 return GrabResult::Unchanged;
             }
@@ -1216,6 +1228,10 @@ impl Source {
             let row_bytes = w * 4;
             let total_bytes = row_bytes * h;
             let data_ptr = (*img).data as *const u8;
+            if data_ptr.is_null() || bpl < row_bytes || w == 0 || h == 0 {
+                destroy_ximage(img);
+                return GrabResult::Unchanged;
+            }
 
             let fresh = if bpl == row_bytes {
                 let src_slice = std::slice::from_raw_parts(data_ptr, total_bytes);
