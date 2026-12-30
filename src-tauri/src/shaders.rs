@@ -117,6 +117,10 @@ fn legacy_to_unified(body: &str) -> String {
     let mut out = String::from(
         "#define src u_t0\n#define original u_t1\n#define color u_o0\n",
     );
+    // Match the native restore passes. User strength is mixed once at presentation.
+    if body.contains("strength") {
+        out.push_str("const float strength = 1.0;\n");
+    }
     out.push_str(body);
     out
 }

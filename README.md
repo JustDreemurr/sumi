@@ -62,7 +62,7 @@ pnpm tauri dev
 # 运行 Rust 单元测试与 ABI / 滤镜图校验
 cargo test --manifest-path src-tauri/Cargo.toml
 
-# 在独立的 Xvfb 显示上同时验证 XComposite 缓冲区切换和 MIT-SHM 采集
+# 在 Xvfb 下验证采集、全部滤镜的像素输出和预览着色器编译（需 glslangValidator）
 xvfb-run -a cargo test --manifest-path src-tauri/Cargo.toml -- --include-ignored
 
 # 构建发布版本（请勿直接使用裸 cargo build --release，否则缺少前端打包资源）

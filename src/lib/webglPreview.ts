@@ -20,8 +20,8 @@ const DISPLAY_300 = `#version 300 es
 precision highp float;
 in vec2 uv;
 out vec4 color;
-uniform sampler2D src;
-uniform sampler2D original;
+uniform highp sampler2D src;
+uniform highp sampler2D original;
 uniform float strength;
 uniform float split;
 uniform float zoom;
@@ -49,7 +49,8 @@ function assemblePassEs300(pass: WireShaderPass): string {
     "uniform vec2 u_dstSize;",
   ];
   for (let i = 0; i < pass.inputs.length; i++) {
-    lines.push(`uniform sampler2D u_t${i};`);
+    // Low-precision samples can turn equal-luma colors into a false FSR edge.
+    lines.push(`uniform highp sampler2D u_t${i};`);
   }
   const nout = Math.max(1, pass.outputs.length);
   for (let i = 0; i < nout; i++) {
